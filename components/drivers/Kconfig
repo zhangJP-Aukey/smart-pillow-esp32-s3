@@ -1,0 +1,26 @@
+menu "GZP5859D-C pressure acquisition"
+config PILLOW_GZP_SETTLE_MS
+    int "Application startup settling delay (ms; not a guaranteed sensor ready flag)"
+    range 10 1000
+    default 20
+config PILLOW_GZP_IIR_SHIFT
+    int "IIR alpha=1/(2^shift), after median-of-three"
+    range 0 8
+    default 2
+config PILLOW_GZP_RANGE_MARGIN_PA
+    int "Measurement diagnostic range margin (Pa; NOT safety pressure limit)"
+    range 0 2000
+    default 500
+config PILLOW_GZP_ZERO_MAX_PA
+    int "Maximum absolute ambient offset accepted for manual zero (Pa)"
+    range 1 2000
+    default 1000
+config PILLOW_GZP_ZERO_SPREAD_PA
+    int "Maximum ambient calibration spread (Pa)"
+    range 1 1000
+    default 200
+config PILLOW_GZP_UNCHANGED_SAMPLES
+    int "Identical raw sample warning count (diagnostic only)"
+    range 10 10000
+    default 300
+endmenu

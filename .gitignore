@@ -1,0 +1,12 @@
+/bin/
+/build/
+/docs/
+/host/
+/legacy/
+/managed_components/
+/test/
+/tmp/
+/tools/
+.clang-format
+*.md
+

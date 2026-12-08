@@ -1,0 +1,128 @@
+menu "Smart pillow framework"
+
+config PILLOW_MQTT_TLS
+    bool "Verify MQTT server using TLS and certificate bundle"
+    default y
+    select MBEDTLS_CERTIFICATE_BUNDLE
+
+
+config PILLOW_ZONE_COUNT
+    int "Logical pressure zone count"
+    range 1 18
+    default 8
+
+config PILLOW_AUTO_CONTROL_ENABLED
+    bool "Enable automatic pressure control"
+    default n
+    help
+        Keep disabled until hardware, limits, and safety behavior are validated.
+
+config PILLOW_SENSOR_PERIOD_MS
+    int "Sensor service period (ms)"
+    range 10 5000
+    default 100
+
+config PILLOW_SAFETY_PERIOD_MS
+    int "Safety supervision period (ms)"
+    range 5 1000
+    default 20
+
+config PILLOW_ALGORITHM_PERIOD_MS
+    int "Algorithm task notification wait timeout (ms)"
+    range 10 5000
+    default 100
+    help
+        New pressure snapshots wake the task immediately. Each snapshot is
+        inferred at most once. This timeout also lets it poll action feedback.
+
+config PILLOW_APP_POLL_PERIOD_MS
+    int "APP service poll period (ms)"
+    range 50 10000
+    default 500
+
+config PILLOW_STORAGE_PERIOD_MS
+    int "Storage service poll period (ms)"
+    range 50 60000
+    default 1000
+
+config PILLOW_ACTUATOR_QUEUE_LENGTH
+    int "Actuator request queue length"
+    range 1 64
+    default 18
+
+config PILLOW_CONTROL_QUEUE_LENGTH
+    int "Control event queue length"
+    range 4 64
+    default 24
+
+config PILLOW_LOG_QUEUE_LENGTH
+    int "RAM log queue length"
+    range 8 128
+    default 32
+
+config PILLOW_STORAGE_BATCH_SIZE
+    int "Maximum log records processed per storage wake"
+    range 1 32
+    default 8
+
+config PILLOW_SNAPSHOT_MAX_AGE_MS
+    int "Maximum sensor data age (ms, framework default only)"
+    range 10 10000
+    default 1000
+
+config PILLOW_SAFETY_STACK
+    int "Safety task stack size"
+    default 3072
+config PILLOW_SENSOR_STACK
+    int "Sensor task stack size"
+    default 4096
+config PILLOW_CONTROL_STACK
+    int "Control task stack size"
+    default 4096
+config PILLOW_ALGORITHM_STACK
+    int "Algorithm task stack size (bytes)"
+    range 4096 32768
+    default 4096
+    help
+        Adjust after profiling the real model. Keep large tensor arenas in
+        static storage or model-owned heap memory, not on the task stack.
+config PILLOW_ACTUATOR_STACK
+    int "Actuator task stack size"
+    default 3072
+config PILLOW_APP_STACK
+    int "APP task stack size"
+    default 4096
+config PILLOW_STORAGE_STACK
+    int "Storage task stack size"
+    default 3072
+
+config PILLOW_SAFETY_PRIORITY
+    int "Safety task priority"
+    range 1 24
+    default 19
+config PILLOW_SENSOR_PRIORITY
+    int "Sensor task priority"
+    range 1 24
+    default 17
+config PILLOW_CONTROL_PRIORITY
+    int "Control task priority"
+    range 1 24
+    default 17
+config PILLOW_ACTUATOR_PRIORITY
+    int "Actuator task priority"
+    range 1 24
+    default 18
+config PILLOW_ALGORITHM_PRIORITY
+    int "Algorithm task priority"
+    range 1 24
+    default 16
+config PILLOW_APP_PRIORITY
+    int "APP task priority"
+    range 1 24
+    default 15
+config PILLOW_STORAGE_PRIORITY
+    int "Storage task priority"
+    range 1 24
+    default 13
+
+endmenu
