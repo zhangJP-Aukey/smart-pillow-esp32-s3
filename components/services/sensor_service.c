@@ -8,7 +8,7 @@
 #include "sensor_service.h"
 #include "imu_service.h"
 #include "boot_fill.h"
-#include "drv_pressure.h"
+#include "drv_gzp5859_sensor.h"
 #include "device_state.h"
 #include "esp_timer.h"
 #include "esp_log.h"

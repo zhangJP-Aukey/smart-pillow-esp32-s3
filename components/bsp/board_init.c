@@ -119,10 +119,10 @@ esp_err_t board_init(void)
 {
   ESP_LOGI("bsp", "%s; validation=%d; board_power_inhibited=%d", s_board.name, s_board.validation,
     board_power_inhibited());
-  for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]); ++i)
+  /*for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]); ++i)
   {
-    ESP_LOGI("bsp", "%s=GPIO%d%s", s_pins[i].name, s_pins[i].pin,
-      board_gpio_is_strapping(s_pins[i].pin) ? " STRAPPING: verify electrically" : "");
-  }
+    ESP_LOGI("bsp", "%s=GPIO%d%s", s_pins[i].name,
+  s_pins[i].pin,board_gpio_is_strapping(s_pins[i].pin) ? " STRAPPING: verify electrically" : "");
+  }*/
   return board_validate_config(&s_board);
 }

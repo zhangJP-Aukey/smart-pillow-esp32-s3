@@ -10,8 +10,7 @@
 #include "sdkconfig.h"
 #include "host/ble_gap.h"
 
-/* Temporary unencrypted link test: restore to 1 after diagnosis. */
-/* BLE encrypted business transport: 1 = enabled, 0 = disabled. */
+/* Restore encrypted BLE business transport after the temporary link diagnosis. */
 #define PILLOW_BLE_SECURITY_ENABLED 1
 
 /* All APIs must run on the NimBLE host task. Local UI must enqueue work there. */
@@ -30,6 +29,12 @@ typedef enum
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 int pillow_ble_security_init(void);
+/**
+ * @brief 输出恢复后的绑定数量及本端安全记录元信息，不输出密钥内容。
+ * @return 无返回值。
+ * @note 仅在 NimBLE Host 同步后调用；记录来自存储缓存，不直接回读 Flash。
+ */
+void pillow_ble_security_log_bonds(void);
 /**
  * @brief 处理连接、配对及加密事件，推进安全状态、安排超时检查并拒绝不符合要求的链路。
  * @param[in,out] event 事件。

@@ -164,6 +164,7 @@ static void on_reset(int reason)
  */
 static void on_sync(void)
 {
+  pillow_ble_security_log_bonds();
   int rc = ble_hs_util_ensure_addr(0); /* Prefer the controller public MAC. */
   if (rc == 0)
   {

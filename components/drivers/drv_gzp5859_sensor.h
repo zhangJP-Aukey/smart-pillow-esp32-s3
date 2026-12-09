@@ -1,11 +1,43 @@
 /**
- * @file drv_pressure.h
- * @brief 压力接口声明。
+ * @file drv_gzp5859_sensor.h
+ * @brief GZP5859D八路压力采集接口。
  * @author Pillow 项目维护者
  * @date 2026-12-08
  */
 #pragma once
 #include "pressure_data.h"
+#include <stdint.h>
+#include <stddef.h>
+
+/* GZP5859D-C V1.2 p18: exact 24-bit sign extension, including 0x800000. */
+/**
+ * @brief 截取原始值低 24 位并进行二进制补码符号扩展，返回有符号压力码。
+ * @param[in] raw 原始值。
+ * @return 返回 int32_t 类型的计算或查询结果，具体取值见实现。
+ * @note 内部辅助函数，由本模块控制调用时序。
+ */
+int32_t gzp5859d_signed24(uint32_t raw);
+
+/**
+ * @brief 按配置量程跨度将有符号原始压力码换算为帕，并进行正负对称舍入。
+ * @param[in] raw 原始值。
+ * @param[in] min_pa 最小 帕。
+ * @param[in] max_pa 最大 帕。
+ * @return 返回 int32_t 类型的计算或查询结果，具体取值见实现。
+ * @note 内部辅助函数，由本模块控制调用时序。
+ */
+int32_t gzp5859d_pressure_pa(int32_t raw, int32_t min_pa, int32_t max_pa);
+
+/**
+ * @brief 比较并交换三个压力样本，返回中间值以抑制单点尖峰。
+ * @param[in] a 临时值。
+ * @param[in] b 字节。
+ * @param[in] c 临时数据。
+ * @return 返回 int32_t 类型的计算或查询结果，具体取值见实现。
+ * @note 内部辅助函数，由本模块控制调用时序。
+ */
+int32_t gzp5859d_median3(int32_t a, int32_t b, int32_t c);
+
 /**
  * @brief 加载压力配置并校验八路复用器映射无重复，初始化 TCA9548A 并清空通道采样状态。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。

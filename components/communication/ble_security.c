@@ -153,6 +153,40 @@ void pillow_ble_security_reset(void)
 }
 
 /**
+ * @brief 枚举绑定身份并输出本端 LTK 存在标志及密钥长度，供断电恢复检查。
+ * @return 无返回值。
+ * @note 仅由同步后的 Host 任务调用；不写入存储、不输出密钥或对端地址。
+ */
+void pillow_ble_security_log_bonds(void)
+{
+#if PILLOW_BLE_SECURITY_ENABLED && CONFIG_BT_NIMBLE_MAX_BONDS > 0
+  ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS]; /* 已恢复的绑定身份地址列表。 */
+  int count = 0;                                /* 成功枚举的绑定数量。 */
+  int rc = ble_store_util_bonded_peers(peers, &count, CONFIG_BT_NIMBLE_MAX_BONDS); /* 枚举结果。 */
+  if (rc != 0)
+  {
+    ESP_LOGW(TAG, "BLE bond enumeration failed: rc=%d", rc);
+    return;
+  }
+  ESP_LOGI(TAG, "BLE bond count=%d (host sync; restored store metadata)", count);
+  for (int i = 0; i < count; ++i)
+  {
+    struct ble_store_key_sec key = { 0 };     /* 按对端身份查询本端安全记录。 */
+    struct ble_store_value_sec value = { 0 }; /* 包含密钥的记录，仅打印非敏感元信息。 */
+    key.peer_addr = peers[i];
+    rc = ble_store_read_our_sec(&key, &value);
+    if (rc != 0)
+    {
+      ESP_LOGW(TAG, "BLE bond[%d]: store=our_sec read_rc=%d (metadata unavailable)", i, rc);
+      continue;
+    }
+    ESP_LOGI(TAG, "BLE bond[%d]: store=our_sec read_rc=0 ltk_present=%u key_size=%u", i,
+      (unsigned)value.ltk_present, (unsigned)value.key_size);
+  }
+#endif
+}
+
+/**
  * @brief 按连接句柄查询当前 BLE 安全状态，对非当前连接返回未连接状态。
  * @param[in] conn 连接。
  * @return 返回 pillow_ble_security_state_t 类型的计算或查询结果，具体取值见实现。
