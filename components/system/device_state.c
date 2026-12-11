@@ -1,7 +1,7 @@
 /**
  * @file device_state.c
  * @brief 设备 状态实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "device_state.h"

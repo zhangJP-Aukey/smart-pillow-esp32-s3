@@ -1,7 +1,7 @@
 /**
  * @file drv_qma6100.c
  * @brief qma6100实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "sdkconfig.h"

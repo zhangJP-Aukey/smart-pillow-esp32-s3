@@ -1,7 +1,7 @@
 /**
  * @file drv_tca9548a.c
  * @brief tca9548a实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "drv_i2c.h"

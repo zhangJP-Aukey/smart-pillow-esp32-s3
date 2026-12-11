@@ -1,23 +1,20 @@
 /**
  * @file drv_pump.c
  * @brief 泵实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "drv_adc.h"
 #include "drv_pump.h"
-#include "board_pump_parameters.h"
 #include <string.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#ifndef DRV_PUMP_HOST_TEST
 #include "driver/gpio.h"
 #include "driver/mcpwm_prelude.h"
 #include "esp_adc/adc_oneshot.h"
 #include "freertos/semphr.h"
-#endif
 
 static drv_pump_config_t s_config;                         /* s_config：配置。 */
 static drv_pump_status_t s_status;                         /* s_status：状态。 */
@@ -26,11 +23,7 @@ static TaskHandle_t s_owner;                               /* s_owner：所有�
 static int64_t s_start_us, s_deadline_us,
   s_last_poll_us; /* s_start_us：启动 微秒；s_deadline_us：截止时间 微秒；s_last_poll_us：上次 轮询
                      微秒。 */
-static bool s_backend_ready;              /* s_backend_ready：后端 就绪标志。 */
-static drv_pump_feedback_t s_mock_sample; /* s_mock_sample：模拟 样本。 */
-static esp_err_t s_mock_read_error, s_mock_operation_error,
-  s_mock_shutdown_error; /* s_mock_read_error：模拟 读取 错误；s_mock_operation_error：模拟 操作
-                            错误；s_mock_shutdown_error：模拟 关断 错误。 */
+static bool s_backend_ready; /* s_backend_ready：后端 就绪标志。 */
 
 /* Only owner mutates s_status; readers copy this published snapshot. */
 static drv_pump_status_t s_published; /* s_published：已发布快照。 */
@@ -111,7 +104,6 @@ static esp_err_t validate_limits(void)
   return timing_config();
 }
 
-#ifndef DRV_PUMP_HOST_TEST
 /**
  * @brief 仅在尚无错误时保存首个失败码，避免后续清理操作覆盖原始故障。
  * @param[in,out] first 首个。
@@ -133,7 +125,6 @@ static struct
   mcpwm_oper_handle_t oper[2];        /* oper：操作器。 */
   mcpwm_cmpr_handle_t comparator[2];  /* comparator：比较器。 */
   mcpwm_gen_handle_t high[2], low[2]; /* high：高侧；low：低侧。 */
-  adc_oneshot_unit_handle_t adc;      /* adc：ADC。 */
   SemaphoreHandle_t stopped;          /* stopped：停止信号。 */
   bool timer_enabled, timer_running,
     boost_configured; /* timer_enabled：定时器 启用标志；timer_running：定时器
@@ -279,15 +270,7 @@ static esp_err_t hardware_cleanup(void)
     }
     s_hw.timer = NULL;
   }
-  if (s_hw.adc)
-  {
-    err = adc_oneshot_del_unit(s_hw.adc);
-    if (err != ESP_OK)
-    {
-      return err;
-    }
-    s_hw.adc = NULL;
-  }
+  /* ADC1由drv_adc统一拥有，泵清理不得删除共享单元。 */
   if (s_hw.stopped)
   {
     vSemaphoreDelete(s_hw.stopped);
@@ -415,7 +398,7 @@ static esp_err_t configure_leg(int leg)
 }
 
 /**
- * @brief 校验硬件并准备升压，按配置创建 ADC，建立 MCPWM 定时器及双桥臂后启用外设。
+ * @brief 校验硬件和共享ADC就绪状态，准备升压及MCPWM定时器与双桥臂。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
@@ -427,12 +410,16 @@ static esp_err_t hardware_init(void)
     return ESP_ERR_INVALID_ARG;
   }
   if (!s_config.skip_adc_monitoring &&
-    (s_config.adc_unit != 1 || s_config.current_channel < 0 || s_config.current_channel > 9 ||
-      s_config.temperature_channel < 0 || s_config.temperature_channel > 9 ||
-      s_config.current_channel == s_config.temperature_channel ||
-      s_config.adc_attenuation < ADC_ATTEN_DB_0 || s_config.adc_attenuation > ADC_ATTEN_DB_12))
+    (s_config.adc_unit != 1 || s_config.current_channel != BOARD_ADC_PUMP_CURRENT_CHANNEL ||
+      s_config.temperature_channel != BOARD_ADC_PUMP_TEMP_CHANNEL ||
+      s_config.adc_attenuation != ADC_ATTEN_DB_12))
   {
     return ESP_ERR_INVALID_ARG;
+  }
+  if (!s_config.skip_adc_monitoring && !drv_adc_is_ready())
+  {
+    /* ADC由采集服务统一初始化；依赖未就绪时禁止继续建立功率控制资源。 */
+    return ESP_ERR_INVALID_STATE;
   }
   uint64_t used = 0; /* used：已使用。 */
   int pins[] = { s_config.high_gpio[0], s_config.low_gpio[0], s_config.high_gpio[1],
@@ -462,27 +449,6 @@ static esp_err_t hardware_init(void)
   if (!s_hw.stopped)
   {
     return ESP_ERR_NO_MEM;
-  }
-  if (!s_config.skip_adc_monitoring)
-  {
-    adc_oneshot_unit_init_cfg_t adc = { .unit_id = ADC_UNIT_1 }; /* adc：泵反馈 ADC 单元配置。 */
-    err = adc_oneshot_new_unit(&adc, &s_hw.adc);
-    if (err != ESP_OK)
-    {
-      return err;
-    }
-    adc_oneshot_chan_cfg_t channel = { .atten = s_config.adc_attenuation,
-      .bitwidth = ADC_BITWIDTH_12 }; /* channel：电流和温度 ADC 通道配置。 */
-    err = adc_oneshot_config_channel(s_hw.adc, s_config.current_channel, &channel);
-    if (err != ESP_OK)
-    {
-      return err;
-    }
-    err = adc_oneshot_config_channel(s_hw.adc, s_config.temperature_channel, &channel);
-    if (err != ESP_OK)
-    {
-      return err;
-    }
   }
   mcpwm_timer_config_t timer = { .group_id = s_config.mcpwm_group,
     .clk_src = MCPWM_TIMER_CLK_SRC_DEFAULT,
@@ -558,7 +524,6 @@ static esp_err_t hardware_start_pwm(void)
   }
   return err;
 }
-#endif
 
 /**
  * @brief 检查板级禁能及辅助泵授权；临时联调允许候选配置，正常模式仍要求硬件验证资格。
@@ -567,10 +532,6 @@ static esp_err_t hardware_start_pwm(void)
  */
 static bool power_permitted(void)
 {
-  if (s_status.mock)
-  {
-    return true;
-  }
   const board_config_t *board = board_get_config(); /* board：板级。 */
   if (s_config.allow_unverified_test)
   {
@@ -586,85 +547,57 @@ static bool power_permitted(void)
 }
 
 /**
- * @brief 根据真实或模拟后端选择关断操作，真实硬件执行强制关管、关闭升压和停止定时器。
+ * @brief 强制关管、关闭升压和停止定时器。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
 static esp_err_t backend_off(void)
 {
-  if (s_status.mock)
-  {
-    return s_mock_shutdown_error;
-  }
-#ifndef DRV_PUMP_HOST_TEST
   return hardware_force_off();
-#else
-  return ESP_ERR_NOT_SUPPORTED;
-#endif
 }
 
 /**
- * @brief 根据后端类型返回模拟操作结果或拉高升压使能，开始泵供电稳定等待阶段。
+ * @brief 拉高升压使能，开始泵供电稳定等待阶段。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
 static esp_err_t backend_power_on(void)
 {
-  if (s_status.mock)
-  {
-    return s_mock_operation_error;
-  }
-#ifndef DRV_PUMP_HOST_TEST
   return gpio_set_level(s_config.boost_gpio, 1);
-#else
-  return ESP_ERR_NOT_SUPPORTED;
-#endif
 }
 
 /**
- * @brief 按后端类型返回模拟结果或调用 MCPWM 硬件启动函数，开始输出驱动波形。
+ * @brief 调用 MCPWM 硬件启动函数，开始输出驱动波形。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
 static esp_err_t backend_start_pwm(void)
 {
-  if (s_status.mock)
-  {
-    return s_mock_operation_error;
-  }
-#ifndef DRV_PUMP_HOST_TEST
   return hardware_start_pwm();
-#else
-  return ESP_ERR_NOT_SUPPORTED;
-#endif
 }
 
 /**
- * @brief 按后端类型读取模拟反馈或真实 ADC，返回泵电流、温度原始值及采样时间。
+ * @brief 读取真实 ADC，返回泵电流、温度原始值及采样时间。
  * @param[in,out] sample 样本。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
 static esp_err_t backend_read(drv_pump_feedback_t *sample)
 {
-  if (s_status.mock)
-  {
-    *sample = s_mock_sample;
-    return s_mock_read_error;
-  }
-#ifndef DRV_PUMP_HOST_TEST
-  esp_err_t err =
-    adc_oneshot_read(s_hw.adc, s_config.current_channel, &sample->current_raw); /* err：错误码。 */
+  drv_adc_sample_t current;     /* 共用ADC1取得的泵电流采样。 */
+  drv_adc_sample_t temperature; /* 共用ADC1取得的泵温度采样。 */
+  esp_err_t err = drv_adc_read(
+    DRV_ADC_PUMP_CURRENT, BOARD_ADC_FILTER_SAMPLES, &current); /* 保留采样、校准与诊断错误。 */
   if (err != ESP_OK)
   {
     return err;
   }
-  err = adc_oneshot_read(s_hw.adc, s_config.temperature_channel, &sample->temperature_raw);
-  sample->timestamp_us = esp_timer_get_time();
+  err = drv_adc_read(DRV_ADC_PUMP_TEMP, BOARD_ADC_FILTER_SAMPLES, &temperature);
+  sample->current_raw = current.raw;
+  sample->temperature_raw = temperature.raw;
+  /* 使用首路采样开始时刻，不以完成时刻掩盖读取耗时。 */
+  sample->timestamp_us = current.acquired_us;
   return err;
-#else
-  return ESP_ERR_NOT_SUPPORTED;
-#endif
 }
 
 /**
@@ -758,27 +691,22 @@ static esp_err_t read_checked(void)
 /**
  * @brief 登记 Core1 泵资源所有者，检查硬件资格及保护参数，初始化所选后端并建立停止状态。
  * @param[in] config 配置。
- * @param[in] mock 模拟。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
-static esp_err_t initialize(const drv_pump_config_t *config, bool mock)
+static esp_err_t initialize(const drv_pump_config_t *config)
 {
   if (!config)
   {
     return ESP_ERR_INVALID_ARG;
   }
-  if (s_owner || (!mock && xPortGetCoreID() != 1))
+  if (s_owner || xPortGetCoreID() != 1)
   {
     return ESP_ERR_INVALID_STATE;
   }
   s_owner = xTaskGetCurrentTaskHandle();
   s_config = *config;
-  s_status = (drv_pump_status_t){ .state = DRV_PUMP_INHIBITED, .mock = mock };
-  s_mock_read_error = ESP_OK;
-  s_mock_operation_error = ESP_OK;
-  s_mock_shutdown_error = ESP_OK;
-  memset(&s_mock_sample, 0, sizeof(s_mock_sample));
+  s_status = (drv_pump_status_t){ .state = DRV_PUMP_INHIBITED };
   /* Qualification is checked BEFORE allocating or touching any real peripheral. */
   if (!power_permitted())
   {
@@ -794,18 +722,12 @@ static esp_err_t initialize(const drv_pump_config_t *config, bool mock)
     return err;
   }
   s_backend_ready = true;
-  if (!mock)
+  err = hardware_init();
+  if (err != ESP_OK)
   {
-#ifndef DRV_PUMP_HOST_TEST
-    err = hardware_init();
-#else
-    err = ESP_ERR_NOT_SUPPORTED;
-#endif
-    if (err != ESP_OK)
-    {
-      return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
-    }
+    return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
   }
+
   err = backend_off();
   if (err != ESP_OK)
   {
@@ -830,18 +752,7 @@ esp_err_t drv_pump_init(void)
   {
     return err;
   }
-  return initialize(&config, false);
-}
-
-/**
- * @brief 使用调用方提供的模拟参数初始化泵状态机，不创建真实 MCPWM 或 ADC 外设。
- * @param[in] simulation simulation。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_init_mock(const drv_pump_config_t *simulation)
-{
-  return initialize(simulation, true);
+  return initialize(&config);
 }
 
 /**
@@ -1023,7 +934,7 @@ esp_err_t drv_pump_clear_fault(void)
 }
 
 /**
- * @brief 由资源所有者关闭并释放泵硬件或模拟后端，清除所有者和驱动状态。
+ * @brief 由资源所有者关闭并释放泵硬件资源，清除所有者和驱动状态。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
@@ -1037,12 +948,10 @@ esp_err_t drv_pump_deinit(void)
   if (s_backend_ready)
   {
     err = backend_off();
-#ifndef DRV_PUMP_HOST_TEST
-    if (err == ESP_OK && !s_status.mock)
+    if (err == ESP_OK)
     {
       err = hardware_cleanup();
     }
-#endif
     if (err != ESP_OK)
     {
       return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
@@ -1074,43 +983,6 @@ esp_err_t drv_pump_get_status(drv_pump_status_t *out)
 }
 
 /**
- * @brief 在模拟模式下注入电流温度样本和读取错误，供状态机保护测试使用。
- * @param[in] sample 样本。
- * @param[in] read_error 读取 错误。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_mock_feedback(const drv_pump_feedback_t *sample, esp_err_t read_error)
-{
-  if (!is_owner() || !s_status.mock || !sample)
-  {
-    return ESP_ERR_INVALID_STATE;
-  }
-  s_mock_sample = *sample;
-  s_mock_read_error = read_error;
-  return ESP_OK;
-}
-
-/**
- * @brief 在模拟模式下注入启动操作及关断错误，供后端异常路径测试使用。
- * @param[in] operation_error 操作 错误。
- * @param[in] shutdown_error 关断 错误。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_mock_backend_error(esp_err_t operation_error, esp_err_t shutdown_error)
-{
-  if (!is_owner() || !s_status.mock)
-  {
-    return ESP_ERR_INVALID_STATE;
-  }
-  s_mock_operation_error = operation_error;
-  s_mock_shutdown_error = shutdown_error;
-  return ESP_OK;
-}
-
-#ifndef DRV_PUMP_HOST_TEST
-/**
  * @brief 提供候选 PWM、桥臂及 ADC 映射配置；死区和保护参数保留待验证状态。
  * @param[out] out 输出。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
@@ -1133,8 +1005,9 @@ esp_err_t drv_pump_get_config(drv_pump_config_t *out)
     .low_gpio = { DRV_PUMP_R_PWM_N_GPIO, DRV_PUMP_L_PWM_N_GPIO },
     .boost_gpio = DRV_PUMP_BOOST_EN_GPIO,
     .adc_unit = 1,
-    .current_channel = (DRV_ADC_PUMP_CURRENT_GPIO - 1),
-    .temperature_channel = (DRV_ADC_PUMP_TEMP_GPIO - 1),
+    .current_channel = BOARD_ADC_PUMP_CURRENT_CHANNEL,
+    .temperature_channel = BOARD_ADC_PUMP_TEMP_CHANNEL,
+    .adc_attenuation = ADC_ATTEN_DB_12,
     .adc_max_raw = BOARD_PUMP_ADC_MAX_RAW,
     .temperature_hot_above = BOARD_PUMP_TEMPERATURE_HOT_ABOVE,
     .skip_adc_monitoring = BOARD_PUMP_SKIP_ADC_MONITORING,
@@ -1148,5 +1021,3 @@ esp_err_t drv_pump_get_config(drv_pump_config_t *out)
   };
   return ESP_OK;
 }
-
-#endif

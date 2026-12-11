@@ -1,10 +1,11 @@
 /**
  * @file pressure_target.c
  * @brief 在Core1唯一所有者内执行串口目标调压，支持抽气或自然放气并停机复测。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "pressure_target.h"
+#include "fault_report.h"
 #include "boot_fill.h"
 #include "drv_pump.h"
 #include "drv_valve.h"
@@ -74,7 +75,11 @@ static void report(const char *status)
 {
   pressure_target_result_t result = { s_request.id, status }; /* 协议结果。 */
   ESP_LOGI("target", "id=%lu status=%s", (unsigned long)s_request.id, status);
-  (void)xQueueSend(s_results, &result, 0);
+  if (xQueueSend(s_results, &result, 0) != pdTRUE)
+  {
+    /* 已预约的终态仍无法入队，属于控制链路异常，保留故障等待诊断。 */
+    fault_report_set(REPORT_QUEUE_OVERFLOW, 0, true);
+  }
 }
 
 /**
@@ -264,6 +269,14 @@ bool pressure_target_poll(void)
       finish("PREEMPTED", false);
     }
     s_request = request;
+    for (unsigned i = 0; i < 8; ++i)
+    {
+      if (request.mask & (1U << i))
+      {
+        /* 显式新调节请求开始新一次动作，不重启已锁存故障的泵。 */
+        fault_report_set(REPORT_ACTION_TIMEOUT, i + 1, false);
+      }
+    }
     s_active = s_taken = true;
     s_channel = 0;
     s_phase = TARGET_WAIT_SAMPLE;
@@ -310,6 +323,7 @@ bool pressure_target_poll(void)
   }
   if (now >= s_deadline_us)
   {
+    fault_report_set(REPORT_ACTION_TIMEOUT, s_channel + 1, true);
     finish("TIMEOUT", false);
     return true;
   }

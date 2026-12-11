@@ -1,7 +1,7 @@
 /**
  * @file event_manager.c
  * @brief 事件 管理器实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "event_manager.h"

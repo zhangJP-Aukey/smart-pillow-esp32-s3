@@ -1,7 +1,7 @@
 /**
  * @file drv_valve.h
  * @brief 阀接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
@@ -49,8 +49,8 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route);
 
 typedef struct
 {
-  bool initialized, mock, inhibited,
-    faulted; /* initialized：初始化标志；mock：模拟；inhibited：禁能标志；faulted：故障标志。 */
+  bool initialized, inhibited,
+    faulted;               /* initialized：初始化标志；inhibited：禁能标志；faulted：故障标志。 */
   uint16_t commanded_mask; /* commanded_mask：命令状态 位掩码。 */
   esp_err_t last_error;    /* last_error：上次 错误。 */
 } drv_valve_status_t;
@@ -64,12 +64,7 @@ typedef struct
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t drv_valve_init(void);
-/**
- * @brief 建立模拟阀状态和资源所有者，初始化全关命令状态而不访问真实 GPIO。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_valve_init_mock(void);
+
 /**
  * @brief 先关闭全部阀，复核功率资格后仅打开 GV01 与指定分区阀，失败时回退全关。
  * @param[in] channel 通道。

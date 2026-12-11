@@ -1,14 +1,26 @@
 /**
  * @file pressure_data.h
  * @brief 压力 数据接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+
+/* 当前硬件和通信协议统一使用八路压力，通道数仅在此定义。 */
 #define PILLOW_PRESSURE_COUNT 8
+/* 兼容协议和目标调压使用的名称，避免各模块重复定义数值。 */
+#define PILLOW_PRESSURE_CHANNEL_COUNT PILLOW_PRESSURE_COUNT
+
+/* 1：ZV+GV02开、GV01和VENT关、泵开；0：ZV+VENT开、GV01/GV02关、泵关。 */
+#ifndef PILLOW_ENABLE_ACTIVE_DEFLATE
+#define PILLOW_ENABLE_ACTIVE_DEFLATE 1 // 1: 抽气放气， 0：自然放气
+#endif
+#if PILLOW_ENABLE_ACTIVE_DEFLATE != 0 && PILLOW_ENABLE_ACTIVE_DEFLATE != 1
+#error "PILLOW_ENABLE_ACTIVE_DEFLATE must be 0 (vent) or 1 (extract)"
+#endif
 
 typedef enum
 {

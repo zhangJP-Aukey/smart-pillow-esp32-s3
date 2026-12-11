@@ -1,11 +1,13 @@
 /**
  * @file mqtt_service.c
  * @brief MQTT 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "mqtt_service.h"
+#include "drv_rgb.h"
 #include "task_manager.h"
+#include "fault_report.h"
 #if PILLOW_MQTT_ENABLED
 #include <string.h>
 #include <stdio.h>
@@ -26,7 +28,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 
-#define FRAME_MAX 494
+#define FRAME_MAX PILLOW_WIRE_FRAME_MAX_BYTES
 #define WIFI_UP BIT0
 #define MQTT_UP BIT1
 #define SUB_OK BIT2
@@ -59,21 +61,23 @@ static network_t active;                /* active：活动标志。 */
 static bool have_active;                /* have_active：have 活动标志。 */
 static char device_id[13], client_id[24], down_topic[40],
   up_topic[40]; /* device_id：设备 标识；client_id：客户端 标识；down_topic：down 主题；up_topic：up
-                   主题。 */
+                  主题。 */
 static atomic_int wifi_state, mqtt_state, sub_id,
   published_id; /* wifi_state：WiFi 状态；mqtt_state：MQTT 状态；sub_id：sub
-                   标识；published_id：已发布快照 标识。 */
+                  标识；published_id：已发布快照 标识。 */
 /* Suppress reconnects while intentionally stopping/reconfiguring Wi-Fi. */
 static atomic_bool wifi_reconnect_allowed; /* wifi_reconnect_allowed：WiFi reconnect 允许标志。 */
 static bool wifi_driver_started;           /* Network worker owns start/stop calls. */
 static atomic_uint session;                /* session：会话。 */
 static unsigned long tx_count, tx_enqueued, tx_failed,
   tx_skipped; /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
-                 失败标志；tx_skipped：发送 skipped。 */
+                失败标志；tx_skipped：发送 skipped。 */
 static bool reporting = true;                                   /* reporting：报告。 */
 static uint16_t report_ms = 1000;                               /* report_ms：报告 毫秒。 */
 static int64_t next_report;                                     /* next_report：下次 报告。 */
 static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED; /* report_lock：报告 锁。 */
+static fault_report_stream_t fault_stream; /* MQTT独立发送游标，由网络任务独占。 */
+static unsigned fault_session;             /* 网络任务上次同步的连接代次。 */
 
 /**
  * @brief 构造含帧头、长度和 CRC 的二进制响应，通过 MQTT 上行主题发布。
@@ -86,33 +90,31 @@ static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED; /* report_lock�
 static int send_frame(uint8_t cmd, const uint8_t *data, size_t length)
 {
   /* Only this network worker owns publishing and client start/stop/destroy. */
-  const int qos = cmd == 0x82 ? 0 : 1;         /* qos：qos。 */
+  const int qos = cmd == PILLOW_WIRE_CMD_REALTIME_PRESSURE ? 0 : 1; /* qos：qos。 */
   const bool retain = false, store = qos == 0; /* retain：retain；store：存储。 */
   const bool connected = client && (xEventGroupGetBits(events) & MQTT_UP) &&
     esp_mqtt_client_get_state(client) == MQTT_CLIENT_STATE_CONNECTED; /* connected：连接标志。 */
   const int outbox = client ? esp_mqtt_client_get_outbox_size(client) : -1; /* outbox：outbox。 */
-  if (!connected || length > FRAME_MAX - 8 || (length && !data) || (qos == 0 && outbox != 0))
+  if (!connected || length > FRAME_MAX - PILLOW_WIRE_FRAME_OVERHEAD || (length && !data) ||
+    (qos == 0 && outbox != 0))
   {
     /* At most one queued periodic sample; never build an offline backlog. */
     ESP_LOGW(TAG,
       "[MQTT TX] SKIP connected=%d topic=%s payload_len=%zu cmd=0x%02X qos=%d retain=%d store=%d outbox=%d skipped=%lu reason=%s",
-      connected, up_topic, length + 8, cmd, qos, retain, store, outbox, ++tx_skipped,
-      !connected                                      ? "disconnected" :
-        (length > FRAME_MAX - 8 || (length && !data)) ? "invalid payload" :
-                                                        "outbox busy");
+      connected, up_topic, length + PILLOW_WIRE_FRAME_OVERHEAD, cmd, qos, retain, store, outbox,
+      ++tx_skipped,
+      !connected                                                               ? "disconnected" :
+        (length > FRAME_MAX - PILLOW_WIRE_FRAME_OVERHEAD || (length && !data)) ? "invalid payload" :
+                                                                                "outbox busy");
     return -1;
   }
-  uint8_t frame[FRAME_MAX] = { 0xa5, 0xa5, (uint8_t)((length + 8) >> 8), (uint8_t)(length + 8), 1,
-    cmd }; /* frame：帧。 */
-  if (length)
+  uint8_t frame[FRAME_MAX]; /* 共用编码器输出的完整帧。 */
+  if (!pillow_protocol_encode(cmd, data, length, frame, sizeof(frame)))
   {
-    memcpy(frame + 6, data, length);
+    return -1;
   }
-  uint16_t crc = pillow_protocol_crc16(frame, length + 6); /* crc：CRC。 */
-  frame[length + 6] = crc >> 8;
-  frame[length + 7] = crc;
-  int id = esp_mqtt_client_enqueue(
-    client, up_topic, (const char *)frame, length + 8, qos, retain, store); /* id：标识。 */
+  int id = esp_mqtt_client_enqueue(client, up_topic, (const char *)frame,
+    length + PILLOW_WIRE_FRAME_OVERHEAD, qos, retain, store); /* id：标识。 */
   ++tx_count;
   if (id >= 0)
   {
@@ -124,8 +126,8 @@ static int send_frame(uint8_t cmd, const uint8_t *data, size_t length)
   }
   ESP_LOGI(TAG,
     "[MQTT TX] connected=%d topic=%s payload_len=%zu cmd=0x%02X qos=%d retain=%d store=%d outbox=%d api_ret=%d attempt=%lu enqueue_ok=%lu enqueue_fail=%lu (generated; network delivery/business result unconfirmed)",
-    connected, up_topic, length + 8, cmd, qos, retain, store, outbox, id, tx_count, tx_enqueued,
-    tx_failed);
+    connected, up_topic, length + PILLOW_WIRE_FRAME_OVERHEAD, cmd, qos, retain, store, outbox, id,
+    tx_count, tx_enqueued, tx_failed);
   return id;
 }
 
@@ -141,16 +143,16 @@ static int send_frame(uint8_t cmd, const uint8_t *data, size_t length)
  */
 static int result(uint8_t cmd, uint8_t stage, uint8_t code, const uint8_t *extra, size_t length)
 {
-  uint8_t data[FRAME_MAX - 8] = { cmd, stage, code, 0 }; /* data：数据。 */
-  if (length > sizeof(data) - 4)
+  uint8_t data[FRAME_MAX - PILLOW_WIRE_FRAME_OVERHEAD] = { cmd, stage, code, 0 }; /* data：数据。 */
+  if (length > sizeof(data) - PILLOW_WIRE_RESULT_PREFIX_BYTES)
   {
     return -1;
   }
   if (length)
   {
-    memcpy(data + 4, extra, length);
+    memcpy(data + PILLOW_WIRE_RESULT_PREFIX_BYTES, extra, length);
   }
-  return send_frame(0x84, data, length + 4);
+  return send_frame(PILLOW_WIRE_CMD_RESULT, data, length + PILLOW_WIRE_RESULT_PREFIX_BYTES);
 }
 
 /**
@@ -201,7 +203,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   (void)arg;
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
   {
-    atomic_store(&wifi_state, 2);
+    atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_CONNECTED);
     xEventGroupSetBits(events, WIFI_UP);
     const ip_event_got_ip_t *ip = data; /* ip：ip。 */
     if (ip)
@@ -209,13 +211,17 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
       ESP_LOGI(TAG, "Wi-Fi got IP: " IPSTR, IP2STR(&ip->ip_info.ip));
     }
   }
+  else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED)
+  {
+    drv_rgb_set_wifi_connected(true);
+  }
   else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START)
   {
     if (!atomic_load(&wifi_reconnect_allowed))
     {
       return;
     }
-    atomic_store(&wifi_state, 1);
+    atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_CONNECTING);
     esp_err_t err = esp_wifi_connect(); /* err：错误码。 */
     if (err != ESP_OK)
     {
@@ -224,10 +230,12 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   }
   else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP)
   {
+    drv_rgb_set_wifi_connected(false);
     xEventGroupClearBits(events, WIFI_UP | MQTT_UP | SUB_OK);
   }
   else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED)
   {
+    drv_rgb_set_wifi_connected(false);
     if (!atomic_load(&wifi_reconnect_allowed))
     {
       return;
@@ -238,7 +246,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
       ESP_LOGW(TAG, "Wi-Fi disconnected: reason=%u (%s); retrying", (unsigned)disconnected->reason,
         wifi_disconnect_reason(disconnected->reason));
     }
-    atomic_store(&wifi_state, 1);
+    atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_CONNECTING);
     xEventGroupClearBits(events, WIFI_UP | MQTT_UP | SUB_OK);
     esp_err_t err = esp_wifi_connect(); /* err：错误码。 */
     if (err != ESP_OK)
@@ -268,7 +276,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   switch (id)
   {
   case MQTT_EVENT_CONNECTED:
-    atomic_store(&mqtt_state, 1);
+    atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
     xEventGroupSetBits(events, MQTT_UP);
     atomic_store(&sub_id, esp_mqtt_client_subscribe(e->client, down_topic, 1));
     portENTER_CRITICAL(&report_lock);
@@ -282,13 +290,13 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (e->msg_id == atomic_load(&sub_id) && e->data_len == 1 && e->data &&
       (uint8_t)e->data[0] == 1)
     {
-      atomic_store(&mqtt_state, 2);
+      atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTED);
       xEventGroupSetBits(events, SUB_OK);
       ESP_LOGI(TAG, "Downlink subscription ready (QoS 1)");
     }
     else
     {
-      atomic_store(&mqtt_state, 3);
+      atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_FAILED);
       ESP_LOGW(TAG, "Subscription rejected or QoS 1 not granted");
     }
     break;
@@ -298,11 +306,11 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     xEventGroupSetBits(events, PUB_ACK);
     break;
   case MQTT_EVENT_ERROR:
-    atomic_store(&mqtt_state, 3);
+    atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_FAILED);
     ESP_LOGW(TAG, "MQTT connection/transport error");
     break;
   case MQTT_EVENT_DISCONNECTED:
-    atomic_store(&mqtt_state, 1);
+    atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
     receiving = false;
     atomic_fetch_add(&session, 1);
     xEventGroupClearBits(events, MQTT_UP | SUB_OK);
@@ -338,7 +346,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGW(TAG, "[MQTT RX] DROP: unexpected QoS (expected 1)");
         break;
       }
-      if (e->total_data_len < 8)
+      if (e->total_data_len < PILLOW_WIRE_FRAME_OVERHEAD)
       {
         ESP_LOGW(TAG, "[MQTT RX] DROP: payload too short (minimum 8)");
         break;
@@ -410,6 +418,10 @@ static esp_err_t store_network(network_t *network, bool write)
     nvs_open("pillow_mqtt", write ? NVS_READWRITE : NVS_READONLY, &nvs); /* err：错误码。 */
   if (err != ESP_OK)
   {
+    if (err != ESP_ERR_NVS_NOT_FOUND)
+    {
+      fault_report_set(REPORT_STORAGE, 0, true);
+    }
     return err;
   }
   if (write)
@@ -430,6 +442,14 @@ static esp_err_t store_network(network_t *network, bool write)
     }
   }
   nvs_close(nvs);
+  if (err == ESP_OK)
+  {
+    fault_report_set(REPORT_STORAGE, 0, false);
+  }
+  else if (err != ESP_ERR_NVS_NOT_FOUND)
+  {
+    fault_report_set(REPORT_STORAGE, 0, true);
+  }
   return err;
 }
 
@@ -474,8 +494,8 @@ static esp_err_t connect_network(const network_t *n)
     wifi_driver_started = false;
   }
   xEventGroupClearBits(events, WIFI_UP | MQTT_UP | SUB_OK);
-  atomic_store(&wifi_state, 1);
-  atomic_store(&mqtt_state, 0);
+  atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_CONNECTING);
+  atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_DISCONNECTED);
   wifi_config_t wifi = { 0 }; /* wifi：WiFi。 */
   /* SSIDs are case-sensitive: preserve the APP's UTF-8 bytes exactly. */
   memcpy(wifi.sta.ssid, n->ssid, strlen(n->ssid));
@@ -506,7 +526,7 @@ static esp_err_t connect_network(const network_t *n)
   if (!(xEventGroupWaitBits(events, WIFI_UP, false, true, pdMS_TO_TICKS(CONFIG_TIMEOUT_MS)) &
         WIFI_UP))
   {
-    atomic_store(&wifi_state, 3);
+    atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_FAILED);
     return ESP_ERR_TIMEOUT;
   }
   esp_mqtt_client_config_t cfg = {
@@ -527,7 +547,7 @@ static esp_err_t connect_network(const network_t *n)
     .buffer.size = 256,
     .outbox.limit = 4096,
   }; /* cfg：cfg。 */
-  atomic_store(&mqtt_state, 1);
+  atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
   client = esp_mqtt_client_init(&cfg);
   if (!client)
   {
@@ -545,7 +565,7 @@ static esp_err_t connect_network(const network_t *n)
   if (!(xEventGroupWaitBits(events, SUB_OK, false, true, pdMS_TO_TICKS(CONFIG_TIMEOUT_MS)) &
         SUB_OK))
   {
-    atomic_store(&mqtt_state, 3);
+    atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_FAILED);
     return ESP_ERR_TIMEOUT;
   }
   return ESP_OK;
@@ -582,11 +602,13 @@ static void reconfigure(const job_t *job)
   /* For MQTT changes preserve the old connection until accepted is PUBACKed. */
   if (job->from_mqtt)
   {
-    uint8_t cmd = 5; /* cmd：命令。 */
-    send_frame(0x80, &cmd, 1);
-    if (!wait_published(result(5, 1, 0, NULL, 0)))
+    uint8_t cmd = PILLOW_WIRE_CMD_SET_NETWORK; /* cmd：命令。 */
+    send_frame(PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+    if (!wait_published(result(
+          PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK, NULL, 0)))
     {
-      result(5, 4, 5, NULL, 0);
+      result(
+        PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_TIMEOUT, NULL, 0);
       xSemaphoreGive(config_slot);
       return;
     }
@@ -604,7 +626,8 @@ static void reconfigure(const job_t *job)
     ESP_LOGI(TAG, "New Wi-Fi/MQTT configuration verified and saved");
     if (job->from_mqtt)
     {
-      result(5, 3, 0, NULL, 0);
+      result(
+        PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, NULL, 0);
     }
   }
   else
@@ -617,7 +640,8 @@ static void reconfigure(const job_t *job)
     }
     if (job->from_mqtt)
     {
-      result(5, 4, err == ESP_ERR_TIMEOUT ? 5 : 8, NULL, 0);
+      result(PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED,
+        err == ESP_ERR_TIMEOUT ? PILLOW_WIRE_RESULT_TIMEOUT : PILLOW_WIRE_RESULT_STORAGE, NULL, 0);
     }
   }
   xSemaphoreGive(config_slot);
@@ -631,7 +655,9 @@ static void reconfigure(const job_t *job)
  */
 static bool is_query(uint8_t cmd)
 {
-  return cmd == 3 || cmd == 9 || cmd == 0x0b || cmd == 0x0c || cmd == 0x0e;
+  return cmd == PILLOW_WIRE_CMD_QUERY_PRESSURE || cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS ||
+    cmd == PILLOW_WIRE_CMD_QUERY_DEVICE || cmd == PILLOW_WIRE_CMD_QUERY_NETWORK ||
+    cmd == PILLOW_WIRE_CMD_QUERY_FAULTS;
 }
 
 /**
@@ -644,43 +670,54 @@ static void process_frame(const job_t *job)
 {
   const uint8_t *p = job->data.frame; /* p：指针。 */
   size_t n = job->length;             /* n：元素数量。 */
-  if (n < 8 || n > FRAME_MAX || p[0] != 0xa5 || p[1] != 0xa5 || (((size_t)p[2] << 8) | p[3]) != n ||
-    p[4] != 1 || pillow_protocol_crc16(p, n - 2) != (((uint16_t)p[n - 2] << 8) | p[n - 1]))
+  if (n < PILLOW_WIRE_FRAME_OVERHEAD || n > FRAME_MAX || p[0] != PILLOW_WIRE_FRAME_MAGIC ||
+    p[1] != PILLOW_WIRE_FRAME_MAGIC ||
+    (((size_t)p[PILLOW_WIRE_FRAME_LENGTH_OFFSET] << 8) | p[PILLOW_WIRE_FRAME_LENGTH_OFFSET + 1]) !=
+      n ||
+    p[PILLOW_WIRE_FRAME_VERSION_OFFSET] != PILLOW_WIRE_FRAME_VERSION ||
+    pillow_protocol_crc16(p, n - PILLOW_WIRE_FRAME_CRC_BYTES) !=
+      (((uint16_t)p[n - PILLOW_WIRE_FRAME_CRC_BYTES] << 8) | p[n - 1]))
   {
     ESP_LOGW(
       TAG, "RX topic=%s len=%zu payload=<redacted> parse=invalid frame; discarded", down_topic, n);
     return;
   }
-  uint8_t cmd = p[5]; /* cmd：命令。 */
+  uint8_t cmd = p[PILLOW_WIRE_FRAME_CMD_OFFSET]; /* cmd：命令。 */
   /* Never dump untrusted data or network credentials, even with a bad CRC. */
   ESP_LOGI(TAG, "RX topic=%s len=%zu cmd=%02X payload=<redacted> frame=valid", down_topic, n, cmd);
   /* Never ACK uplink commands, including frames looped back by a server. */
-  if (cmd >= 0x80)
+  if (cmd >= PILLOW_WIRE_CMD_ACK)
   {
     return;
   }
   pillow_ble_command_t command = { 0 }; /* command：命令。 */
-  if (!pillow_protocol_decode(cmd, p + 6, n - 8, &command))
+  if (!pillow_protocol_decode(
+        cmd, p + PILLOW_WIRE_FRAME_DATA_OFFSET, n - PILLOW_WIRE_FRAME_OVERHEAD, &command))
   {
     ESP_LOGW(TAG, "RX cmd=%02X parse=unsupported/invalid parameters", cmd);
-    result(cmd, 4, (cmd >= 1 && cmd <= 0x0e && cmd != 0x0d) ? 1 : 2, NULL, 0);
+    result(cmd, PILLOW_WIRE_STAGE_FAILED,
+      (cmd >= PILLOW_WIRE_CMD_SET_BASIC && cmd <= PILLOW_WIRE_CMD_QUERY_FAULTS &&
+        cmd != PILLOW_WIRE_CMD_RESERVED) ?
+        PILLOW_WIRE_RESULT_INVALID_PARAMETER :
+        PILLOW_WIRE_RESULT_UNSUPPORTED,
+      NULL, 0);
     return;
   }
   ESP_LOGI(TAG, "RX cmd=%02X parse=ok", cmd);
   if (!is_query(cmd) && (xEventGroupGetBits(events) & BLE_PRIORITY))
   {
-    result(cmd, 4, 3, NULL, 0);
+    result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
     return;
   }
-  if (cmd == 5)
+  if (cmd == PILLOW_WIRE_CMD_SET_NETWORK)
   {
     if (!valid_network(&command.network))
     {
-      result(cmd, 4, 1, NULL, 0);
+      result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_INVALID_PARAMETER, NULL, 0);
     }
     else if (xSemaphoreTake(config_slot, 0) != pdTRUE)
     {
-      result(cmd, 4, 3, NULL, 0);
+      result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
     }
     else
     {
@@ -690,46 +727,55 @@ static void process_frame(const job_t *job)
     }
     return;
   }
-  if (cmd == 0x0a)
+  if (cmd == PILLOW_WIRE_CMD_SET_REPORTING)
   {
-    send_frame(0x80, &cmd, 1);
+    send_frame(PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
     portENTER_CRITICAL(&report_lock);
     reporting = command.reporting.enabled;
     report_ms = command.reporting.period_ms;
     next_report = 0;
     portEXIT_CRITICAL(&report_lock);
-    result(cmd, 3, 0, NULL, 0);
+    result(cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, NULL, 0);
   }
-  else if (cmd == 0x0c)
+  else if (cmd == PILLOW_WIRE_CMD_QUERY_NETWORK)
   {
     uint8_t status[] = { atomic_load(&wifi_state), atomic_load(&mqtt_state) }; /* status：状态。 */
-    send_frame(0x80, &cmd, 1);
-    result(cmd, 3, 0, status, sizeof(status));
+    send_frame(PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+    result(cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, status, sizeof(status));
   }
-  else if (cmd == 0x0b)
+  else if (cmd == PILLOW_WIRE_CMD_QUERY_FAULTS)
+  {
+    uint8_t data[FAULT_REPORT_QUERY_BYTES];  /* 当前活动故障快照及结果前缀。 */
+    size_t bytes = fault_report_query(data); /* 大端故障码列表。 */
+    send_frame(PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+    send_frame(PILLOW_WIRE_CMD_RESULT, data, bytes);
+  }
+  else if (cmd == PILLOW_WIRE_CMD_QUERY_DEVICE)
   {
     /* Product identity strings must be explicitly supplied, not invented. */
-    result(cmd, 4, 4, NULL, 0);
+    result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
   }
-  else if (cmd == 3 || cmd == 9)
+  else if (cmd == PILLOW_WIRE_CMD_QUERY_PRESSURE || cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS)
   {
     uint8_t type = command.query_type; /* type：类型。 */
-    if (cmd == 9 && type == 0xff)
+    if (cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS && type == PILLOW_WIRE_QUERY_ALL)
     {
-      for (type = 1; type <= 3; ++type)
+      for (type = PILLOW_WIRE_QUERY_BASIC; type <= PILLOW_WIRE_QUERY_PRESSURE; ++type)
       {
-        result(cmd, 4, 4, &type, 1);
+        result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
       }
     }
     else
     {
-      result(cmd, 4, 4, cmd == 9 ? &type : NULL, cmd == 9 ? 1 : 0);
+      result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY,
+        cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS ? &type : NULL,
+        cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS ? 1 : 0);
     }
   }
   else
   {
     /* No actuator/storage/sleep business backend is active in this build. */
-    result(cmd, 4, 2, NULL, 0);
+    result(cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
   }
 }
 
@@ -774,6 +820,36 @@ static void worker(void *arg)
         ESP_LOGW(TAG, "Stale/disconnected downlink discarded");
       }
     }
+    if (!client || !(xEventGroupGetBits(events) & MQTT_UP))
+    {
+      fault_stream = (fault_report_stream_t){ 0 };
+      continue;
+    }
+    unsigned current_session = atomic_load(&session); /* 捕获短暂断线重连。 */
+    if (fault_session != current_session)
+    {
+      fault_stream = (fault_report_stream_t){ 0 };
+      fault_session = current_session;
+    }
+    if (!(xEventGroupGetBits(events) & SUB_OK))
+    {
+      continue;
+    }
+    for (unsigned i = 0; i < 8; ++i)
+    {
+      fault_report_stream_t pending = fault_stream; /* 仅入队成功才提交游标。 */
+      uint8_t data[PILLOW_WIRE_FAULT_EVENT_BYTES];  /* 单条0x85发生或恢复事件。 */
+      if (!fault_report_next(&pending, data))
+      {
+        fault_stream = pending;
+        break;
+      }
+      if (send_frame(PILLOW_WIRE_CMD_FAULT_EVENT, data, sizeof(data)) < 0)
+      {
+        break;
+      }
+      fault_stream = pending;
+    }
   }
 }
 
@@ -788,7 +864,13 @@ esp_err_t pillow_mqtt_init(void)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init");
+  esp_err_t nvs_status = nvs_flash_init(); /* 不擦除存储，失败时上报已有存储故障类。 */
+  if (nvs_status != ESP_OK)
+  {
+    fault_report_set(REPORT_STORAGE, 0, true);
+    ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(nvs_status));
+    return nvs_status;
+  }
   ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init");
   esp_err_t err = esp_event_loop_create_default(); /* err：错误码。 */
   if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
@@ -815,8 +897,7 @@ esp_err_t pillow_mqtt_init(void)
     esp_wifi_set_country_code(PILLOW_WIFI_COUNTRY_CODE, false), TAG, "Wi-Fi country");
   ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL),
     TAG, "Wi-Fi events");
-  ESP_RETURN_ON_ERROR(
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP events");
+  ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP events");
   uint8_t mac[6]; /* mac：mac。 */
   /* Use the same Bluetooth interface MAC as the BLE advertising identity. */
   ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_BT), TAG, "Bluetooth MAC");
@@ -838,7 +919,7 @@ esp_err_t pillow_mqtt_init(void)
  */
 esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command)
 {
-  if (!command || command->cmd != 5 || !valid_network(&command->network))
+  if (!command || command->cmd != PILLOW_WIRE_CMD_SET_NETWORK || !valid_network(&command->network))
   {
     return ESP_ERR_INVALID_ARG;
   }

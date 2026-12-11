@@ -1,7 +1,7 @@
 /**
  * @file board_safe.c
  * @brief 板级 安全实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "board_init.h"

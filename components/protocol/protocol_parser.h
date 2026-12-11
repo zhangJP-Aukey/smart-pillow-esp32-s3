@@ -1,14 +1,15 @@
 /**
  * @file protocol_parser.h
  * @brief 协议 parser接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "pillow_config.h"
+#include "pressure_data.h"
+#include "pillow_protocol_defs.h"
 
 typedef struct
 {
@@ -72,3 +73,16 @@ bool pillow_protocol_decode(
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 uint16_t pillow_protocol_crc16(const uint8_t *data, size_t length);
+
+/**
+ * @brief 生成BLE/MQTT共用HEX帧，包含大端长度及CRC。
+ * @param[in] cmd 协议命令宏。
+ * @param[in] data DATA载荷，长度为零时可为空。
+ * @param[in] length DATA字节数。
+ * @param[out] frame 输出帧缓冲区。
+ * @param[in] capacity 输出容量。
+ * @return 完整帧字节数；参数或容量无效返回零。
+ * @note 仅封帧，不执行发送或改变链路状态。
+ */
+size_t pillow_protocol_encode(
+  uint8_t cmd, const uint8_t *data, size_t length, uint8_t *frame, size_t capacity);

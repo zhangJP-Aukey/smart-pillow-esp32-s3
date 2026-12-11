@@ -1,7 +1,7 @@
 /**
  * @file drv_gzp5859_sensor.h
  * @brief GZP5859D八路压力采集接口。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once

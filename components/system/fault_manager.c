@@ -1,7 +1,7 @@
 /**
  * @file fault_manager.c
  * @brief 故障 管理器实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "fault_manager.h"

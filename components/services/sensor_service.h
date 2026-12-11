@@ -1,7 +1,7 @@
 /**
  * @file sensor_service.h
  * @brief 传感器 服务接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once

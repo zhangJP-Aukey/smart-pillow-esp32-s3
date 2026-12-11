@@ -1,7 +1,7 @@
 /**
  * @file safety_service.c
  * @brief 安全管理 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "safety_manager.h"

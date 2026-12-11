@@ -1,10 +1,11 @@
 /**
  * @file imu_service.c
  * @brief imu 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "imu_service.h"
+#include "fault_report.h"
 #include "board_init.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -41,6 +42,7 @@ void imu_service_poll(void)
     }
     if (err != ESP_OK)
     {
+      fault_report_set(REPORT_IMU, 0, true);
       return;
     }
     s_ready = true;
@@ -55,8 +57,13 @@ void imu_service_poll(void)
   }
   if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED)
   {
+    fault_report_set(REPORT_IMU, 0, true);
     s_ready = false;
     s_retry_after = now + 1000000;
+  }
+  if (err == ESP_OK && sample.valid)
+  {
+    fault_report_set(REPORT_IMU, 0, false);
   }
   if (now >= s_log_after)
   {

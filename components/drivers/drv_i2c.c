@@ -1,7 +1,7 @@
 /**
  * @file drv_i2c.c
  * @brief I2C实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "sdkconfig.h"

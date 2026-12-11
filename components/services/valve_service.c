@@ -1,7 +1,7 @@
 /**
  * @file valve_service.c
  * @brief 阀 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "pillow_services.h"

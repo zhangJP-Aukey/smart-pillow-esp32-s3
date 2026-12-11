@@ -1,7 +1,7 @@
 /**
  * @file app_main.c
  * @brief 应用 入口实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "board_init.h"

@@ -1,18 +1,16 @@
 /**
  * @file pressure_target.h
  * @brief C3 P1 目标压力请求及 S3 Core1 调压所有者接口。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
 #include "pressure_data.h"
 #include "pillow_types.h"
-#include "pressure_mode.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 /* 与 C3 host 保持相同的目标范围、容差及停机复测策略。 */
-#define PILLOW_PRESSURE_CHANNEL_COUNT 8
 #define PILLOW_TARGET_MIN_PA 1000
 #define PILLOW_TARGET_MAX_PA 10000
 #define PILLOW_TARGET_TOLERANCE_PA 100

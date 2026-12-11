@@ -1,11 +1,10 @@
 /**
  * @file drv_host_uart.c
  * @brief 按 BSP 引脚管理 S3 上位机 UART，隔离协议层与串口外设。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "drv_host_uart.h"
-#include "board_host_uart.h"
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"

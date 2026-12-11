@@ -1,12 +1,15 @@
 /**
  * @file ble_gatt.c
  * @brief BLE gatt实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "ble_gatt.h"
 #include "ble_security.h"
 #include "mqtt_service.h"
+#include "fault_report.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_npl.h"
 
 #include <inttypes.h>
 #include <stddef.h>
@@ -37,12 +40,14 @@ static uint16_t s_notify_conn_handle =
   BLE_HS_CONN_HANDLE_NONE;                             /* s_notify_conn_handle：通知 连接 句柄。 */
 static char s_device_id[13];                           /* s_device_id：设备 标识。 */
 static pillow_ble_command_handler_t s_command_handler; /* s_command_handler：命令 处理器。 */
+static struct ble_npl_callout s_fault_timer;           /* NimBLE主机队列上的故障发送定时器。 */
+static fault_report_stream_t s_fault_stream;           /* BLE独立变化游标，成功发送后提交。 */
 
 /* 8 frame bytes + 5 string lengths + 2 port bytes + maximum strings. */
 enum
 {
-  HEX_MIN_BYTES = 8,
-  HEX_MAX_BYTES = 8 + 5 + 2 + 32 + 64 + 255 + 64 + 64
+  HEX_MIN_BYTES = PILLOW_WIRE_FRAME_OVERHEAD,
+  HEX_MAX_BYTES = PILLOW_WIRE_FRAME_MAX_BYTES + 64
 };
 
 /* One connection; all protocol APIs run on the NimBLE host task. */
@@ -85,6 +90,7 @@ void pillow_ble_gatt_reset_link(void)
   pillow_mqtt_set_ble_priority(false);
   reset_rx();
   s_notify_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+  s_fault_stream = (fault_report_stream_t){ 0 };
 }
 
 /**
@@ -103,6 +109,10 @@ void pillow_ble_gatt_on_subscribe(uint16_t conn_handle, uint16_t attr_handle, bo
   }
   if (notify)
   {
+    if (s_notify_conn_handle != conn_handle)
+    {
+      s_fault_stream = (fault_report_stream_t){ 0 };
+    }
     s_notify_conn_handle = conn_handle;
   }
   else if (s_notify_conn_handle == conn_handle)
@@ -140,15 +150,30 @@ int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data,
   size_t expected; /* expected：预期值。 */
   switch (cmd)
   {
-  case 0x80:
-    expected = 1;
+  case PILLOW_WIRE_CMD_ACK:
+    expected = PILLOW_WIRE_ACK_BYTES;
     break;
-  case 0x81:
-  case 0x82:
-    expected = 1 + 2 * PILLOW_PRESSURE_CHANNEL_COUNT;
+  case PILLOW_WIRE_CMD_PRESSURE:
+  case PILLOW_WIRE_CMD_REALTIME_PRESSURE:
+    expected = PILLOW_WIRE_PRESSURE_STATUS_PREFIX_BYTES +
+      PILLOW_WIRE_PRESSURE_VALUE_BYTES * PILLOW_PRESSURE_CHANNEL_COUNT;
     break;
-  case 0x83:
-    expected = 3;
+  case PILLOW_WIRE_CMD_ADJUSTMENT_STATUS:
+    expected = PILLOW_WIRE_ADJUSTMENT_STATUS_BYTES;
+    break;
+  case PILLOW_WIRE_CMD_RESULT:
+    if (!data || length < PILLOW_WIRE_FAULT_QUERY_PREFIX_BYTES ||
+      length > FAULT_REPORT_QUERY_BYTES || data[0] != PILLOW_WIRE_CMD_QUERY_FAULTS ||
+      data[1] != PILLOW_WIRE_STAGE_COMPLETE || data[2] != (PILLOW_WIRE_RESULT_OK >> 8) ||
+      data[3] != (PILLOW_WIRE_RESULT_OK & 0xff) ||
+      length != PILLOW_WIRE_FAULT_QUERY_PREFIX_BYTES + PILLOW_WIRE_FAULT_ENTRY_BYTES * data[4])
+    {
+      return BLE_HS_EINVAL;
+    }
+    expected = length;
+    break;
+  case PILLOW_WIRE_CMD_FAULT_EVENT:
+    expected = PILLOW_WIRE_FAULT_EVENT_BYTES;
     break;
   default:
     return BLE_HS_EINVAL;
@@ -170,16 +195,16 @@ int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data,
   {
     return BLE_HS_ENOTCONN;
   }
-  uint8_t frame[8 + 1 + 2 * PILLOW_PRESSURE_CHANNEL_COUNT] = { 0xa5, 0xa5, 0, (uint8_t)(8 + length),
-    1, cmd }; /* frame：帧。 */
-  memcpy(frame + 6, data, length);
-  uint16_t crc = pillow_protocol_crc16(frame, 6 + length); /* crc：CRC。 */
-  frame[6 + length] = (uint8_t)(crc >> 8);
-  frame[7 + length] = (uint8_t)crc;
-  size_t chunk_max = mtu - 3; /* chunk_max：分块 最大。 */
-  for (size_t offset = 0; offset < 8 + length;)
+  uint8_t
+    frame[PILLOW_WIRE_FRAME_OVERHEAD + FAULT_REPORT_QUERY_BYTES]; /* 共用编码器输出的完整帧。 */
+  if (!pillow_protocol_encode(cmd, data, length, frame, sizeof(frame)))
   {
-    size_t count = 8 + length - offset; /* count：数量。 */
+    return BLE_HS_EINVAL;
+  }
+  size_t chunk_max = mtu - 3; /* chunk_max：分块 最大。 */
+  for (size_t offset = 0; offset < PILLOW_WIRE_FRAME_OVERHEAD + length;)
+  {
+    size_t count = PILLOW_WIRE_FRAME_OVERHEAD + length - offset; /* count：数量。 */
     if (count > chunk_max)
     {
       count = chunk_max;
@@ -199,6 +224,43 @@ int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data,
   return 0;
 }
 
+/**
+ * @brief 在NimBLE主机任务发送发生/恢复事件，断链后重新同步当前活动集合。
+ * @param[in] event NPL定时事件。
+ * @return 无返回值。
+ * @note 每次最多8条，发送失败不推进游标；不从Core1直接访问BLE。
+ */
+static void report_faults(struct ble_npl_event *event)
+{
+  (void)event;
+  if (s_notify_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+    pillow_ble_security_can_transfer(s_notify_conn_handle))
+  {
+    for (unsigned i = 0; i < 8; ++i)
+    {
+      fault_report_stream_t pending = s_fault_stream; /* 可回滚的发送游标副本。 */
+      uint8_t data[PILLOW_WIRE_FAULT_EVENT_BYTES];    /* 单条0x85 DATA。 */
+      if (!fault_report_next(&pending, data))
+      {
+        s_fault_stream = pending;
+        break;
+      }
+      if (pillow_ble_gatt_send(
+            s_notify_conn_handle, PILLOW_WIRE_CMD_FAULT_EVENT, data, sizeof(data)) != 0)
+      {
+        break;
+      }
+      s_fault_stream = pending;
+    }
+  }
+  int rc = ble_npl_callout_reset(
+    &s_fault_timer, ble_npl_time_ms_to_ticks32(200)); /* 有界发送周期，不改变采样周期。 */
+  if (rc != 0)
+  {
+    ESP_LOGE(TAG, "Fault timer reset failed: rc=%d", rc);
+  }
+}
+
 /* Diagnostic-only: no persistence, clock changes, network setup or actuation.
  * Print full parsed provisioning fields for parser verification. */
 /**
@@ -211,28 +273,28 @@ static void log_command(const pillow_ble_command_t *command)
 {
   switch (command->cmd)
   {
-  case 0x01:
+  case PILLOW_WIRE_CMD_SET_BASIC:
     ESP_LOGI(TAG, "CMD 0x01 user basics: sex=%u (%s) height=%u cm weight=%u kg",
-      (unsigned)command->basic.sex, command->basic.sex == 1 ? "male" : "female",
+      (unsigned)command->basic.sex, command->basic.sex == PILLOW_WIRE_SEX_MALE ? "male" : "female",
       (unsigned)command->basic.height_cm, (unsigned)command->basic.weight_kg);
     break;
-  case 0x02:
+  case PILLOW_WIRE_CMD_SET_SLEEP:
     ESP_LOGI(TAG, "CMD 0x02 user parameters: shoulder_width=%u cm mattress=%u (%s) posture=%u (%s)",
       (unsigned)command->sleep.shoulder_width_cm, (unsigned)command->sleep.mattress_firmness,
-      command->sleep.mattress_firmness == 1   ? "soft" :
-        command->sleep.mattress_firmness == 2 ? "medium" :
-                                                "hard",
+      command->sleep.mattress_firmness == PILLOW_WIRE_MATTRESS_SOFT     ? "soft" :
+        command->sleep.mattress_firmness == PILLOW_WIRE_MATTRESS_MEDIUM ? "medium" :
+                                                                          "hard",
       (unsigned)command->sleep.preferred_posture,
-      command->sleep.preferred_posture == 1 ? "supine" : "side");
+      command->sleep.preferred_posture == PILLOW_WIRE_POSTURE_SUPINE ? "supine" : "side");
     break;
-  case 0x03:
+  case PILLOW_WIRE_CMD_QUERY_PRESSURE:
     ESP_LOGI(TAG, "CMD 0x03 status query (no payload)");
     break;
-  case 0x04:
+  case PILLOW_WIRE_CMD_SET_TIME:
     ESP_LOGI(
       TAG, "CMD 0x04 time sync: unix_time=%" PRIu32 " UTC seconds", command->unix_time_seconds);
     break;
-  case 0x05:
+  case PILLOW_WIRE_CMD_SET_NETWORK:
     ESP_LOGI(TAG, "CMD 0x05 network config:");
     ESP_LOGI(TAG, "  ssid=\"%s\" bytes=%zu", command->network.ssid, strlen(command->network.ssid));
     ESP_LOGI(TAG, "  wifi_password=<redacted> bytes=%zu", strlen(command->network.password));
@@ -243,7 +305,7 @@ static void log_command(const pillow_ble_command_t *command)
       strlen(command->network.mqtt_username));
     ESP_LOGI(TAG, "  mqtt_password=<redacted> bytes=%zu", strlen(command->network.mqtt_password));
     break;
-  case 0x06:
+  case PILLOW_WIRE_CMD_SET_PRESSURE:
     ESP_LOGI(TAG, "CMD 0x06 airbag pressure targets (Pa; 0=skip channel)");
     for (unsigned i = 0; i < PILLOW_PRESSURE_CHANNEL_COUNT; ++i)
     {
@@ -251,37 +313,40 @@ static void log_command(const pillow_ble_command_t *command)
         command->pressure_pa[i] == 0 ? " (skip)" : "");
     }
     break;
-  case 0x07:
+  case PILLOW_WIRE_CMD_STOP:
     ESP_LOGI(TAG, "CMD 0x07 stop adjustment (no payload)");
     break;
-  case 0x08:
+  case PILLOW_WIRE_CMD_SET_MODE:
     ESP_LOGI(TAG, "CMD 0x08 work mode: mode=%u (%s)", (unsigned)command->work_mode,
-      command->work_mode == 1 ? "manual" : "automatic adaptation");
+      command->work_mode == PILLOW_WIRE_MODE_MANUAL ? "manual" : "automatic adaptation");
     break;
-  case 0x09:
+  case PILLOW_WIRE_CMD_QUERY_SETTINGS:
     ESP_LOGI(TAG, "CMD 0x09 saved settings query: type=0x%02X (%s)", (unsigned)command->query_type,
-      command->query_type == 1   ? "user basics" :
-        command->query_type == 2 ? "user parameters" :
-        command->query_type == 3 ? "saved pressure targets (document says seven channels)" :
-                                  "all");
+      command->query_type == PILLOW_WIRE_QUERY_BASIC ?
+        "user basics" :
+        command->query_type == PILLOW_WIRE_QUERY_SLEEP ?
+        "user parameters" :
+        command->query_type == PILLOW_WIRE_QUERY_PRESSURE ?
+        "saved pressure targets (document says seven channels)" :
+        "all");
     break;
-  case 0x0a:
+  case PILLOW_WIRE_CMD_SET_REPORTING:
     ESP_LOGI(TAG, "CMD 0x0A realtime reporting: enabled=%u period=%u ms",
       (unsigned)command->reporting.enabled, (unsigned)command->reporting.period_ms);
     break;
-  case 0x0b:
+  case PILLOW_WIRE_CMD_QUERY_DEVICE:
     ESP_LOGI(TAG, "CMD 0x0B device info query (no payload)");
     break;
-  case 0x0c:
+  case PILLOW_WIRE_CMD_QUERY_NETWORK:
     ESP_LOGI(TAG, "CMD 0x0C network status query (no payload)");
     break;
-  case 0x0e:
+  case PILLOW_WIRE_CMD_QUERY_FAULTS:
     ESP_LOGI(TAG, "CMD 0x0E active faults query (no payload)");
     break;
   default:
     break;
   }
-  if (command->cmd != 0x05 || !PILLOW_MQTT_ENABLED)
+  if (command->cmd != PILLOW_WIRE_CMD_SET_NETWORK || !PILLOW_MQTT_ENABLED)
   {
     ESP_LOGI(TAG, "Diagnostic only: command not executed; receipt ACK only");
   }
@@ -296,9 +361,10 @@ static void log_command(const pillow_ble_command_t *command)
  */
 static void process_frame(uint16_t conn_handle, size_t length)
 {
-  pillow_ble_command_t command = { 0 }; /* command：命令。 */
-  uint8_t cmd = s_rx.bytes[5];          /* cmd：命令。 */
-  if (!pillow_protocol_decode(cmd, s_rx.bytes + 6, length - HEX_MIN_BYTES, &command))
+  pillow_ble_command_t command = { 0 };                   /* command：命令。 */
+  uint8_t cmd = s_rx.bytes[PILLOW_WIRE_FRAME_CMD_OFFSET]; /* cmd：命令。 */
+  if (!pillow_protocol_decode(
+        cmd, s_rx.bytes + PILLOW_WIRE_FRAME_DATA_OFFSET, length - HEX_MIN_BYTES, &command))
   {
     ESP_LOGW(TAG, "HEX rejected: unsupported command or invalid data cmd=0x%02X", cmd);
     return;
@@ -306,7 +372,7 @@ static void process_frame(uint16_t conn_handle, size_t length)
   ESP_LOGI(TAG, "HEX parsed: cmd=0x%02X data_bytes=%zu", cmd, length - HEX_MIN_BYTES);
   /* Intentionally bypass the business hook in diagnostic-only mode. */
   log_command(&command);
-  if (command.cmd == 0x05 && PILLOW_MQTT_ENABLED)
+  if (command.cmd == PILLOW_WIRE_CMD_SET_NETWORK && PILLOW_MQTT_ENABLED)
   {
     esp_err_t err = pillow_mqtt_configure(&command); /* err：错误码。 */
     if (err != ESP_OK)
@@ -316,7 +382,8 @@ static void process_frame(uint16_t conn_handle, size_t length)
     }
     ESP_LOGI(TAG, "Network configuration queued; ACK confirms receipt, not connection success");
   }
-  int rc = pillow_ble_gatt_send(conn_handle, 0x80, &cmd, 1); /* rc：返回码。 */
+  int rc = pillow_ble_gatt_send(
+    conn_handle, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES); /* rc：返回码。 */
   if (rc)
   {
     ESP_LOGW(TAG, "HEX ACK not sent: cmd=0x%02X rc=%d", cmd, rc);
@@ -324,6 +391,16 @@ static void process_frame(uint16_t conn_handle, size_t length)
   else
   {
     ESP_LOGI(TAG, "HEX receipt ACK sent: cmd=0x80 original_cmd=0x%02X", cmd);
+    if (cmd == PILLOW_WIRE_CMD_QUERY_FAULTS)
+    {
+      uint8_t data[FAULT_REPORT_QUERY_BYTES];  /* 同一活动集合的查询结果。 */
+      size_t bytes = fault_report_query(data); /* 含0x84固定结果前缀。 */
+      rc = pillow_ble_gatt_send(conn_handle, PILLOW_WIRE_CMD_RESULT, data, bytes);
+      if (rc != 0)
+      {
+        ESP_LOGW(TAG, "Fault query response failed: rc=%d", rc);
+      }
+    }
   }
 }
 
@@ -357,7 +434,7 @@ static void receive_hex_byte(uint16_t conn_handle, uint8_t byte, int64_t now)
   s_rx.last_part_at = now;
   for (;;)
   {
-    if (s_rx.length && s_rx.bytes[0] != 0xa5)
+    if (s_rx.length && s_rx.bytes[0] != PILLOW_WIRE_FRAME_MAGIC)
     {
       discard_prefix(1);
       continue;
@@ -366,7 +443,7 @@ static void receive_hex_byte(uint16_t conn_handle, uint8_t byte, int64_t now)
     {
       return;
     }
-    if (s_rx.bytes[1] != 0xa5)
+    if (s_rx.bytes[1] != PILLOW_WIRE_FRAME_MAGIC)
     {
       discard_prefix(1);
       continue;
@@ -375,14 +452,15 @@ static void receive_hex_byte(uint16_t conn_handle, uint8_t byte, int64_t now)
     {
       return;
     }
-    size_t length = read_be16(s_rx.bytes + 2); /* length：长度。 */
+    size_t length = read_be16(s_rx.bytes + PILLOW_WIRE_FRAME_LENGTH_OFFSET); /* length：长度。 */
     if (length < HEX_MIN_BYTES || length > HEX_MAX_BYTES)
     {
       ESP_LOGW(TAG, "HEX rejected: invalid frame length=%zu", length);
       discard_prefix(1);
       continue;
     }
-    if (s_rx.length >= 5 && s_rx.bytes[4] != 1)
+    if (s_rx.length > PILLOW_WIRE_FRAME_VERSION_OFFSET &&
+      s_rx.bytes[PILLOW_WIRE_FRAME_VERSION_OFFSET] != PILLOW_WIRE_FRAME_VERSION)
     {
       ESP_LOGW(TAG, "HEX rejected: unsupported protocol version");
       discard_prefix(1);
@@ -392,9 +470,10 @@ static void receive_hex_byte(uint16_t conn_handle, uint8_t byte, int64_t now)
     {
       return;
     }
-    uint16_t calculated_crc =
-      pillow_protocol_crc16(s_rx.bytes, length - 2); /* calculated_crc：calculated CRC。 */
-    uint16_t received_crc = read_be16(s_rx.bytes + length - 2); /* received_crc：已接收 CRC。 */
+    uint16_t calculated_crc = pillow_protocol_crc16(
+      s_rx.bytes, length - PILLOW_WIRE_FRAME_CRC_BYTES); /* calculated_crc：calculated CRC。 */
+    uint16_t received_crc =
+      read_be16(s_rx.bytes + length - PILLOW_WIRE_FRAME_CRC_BYTES); /* received_crc：已接收 CRC。 */
     if (calculated_crc != received_crc)
     {
       ESP_LOGW(TAG, "HEX rejected: CRC mismatch calculated=0x%04X received=0x%04X",
@@ -455,7 +534,7 @@ static int receive_write(uint16_t conn_handle, uint16_t attr_handle, const struc
   if (s_rx.length >= 4)
   {
     ESP_LOGI(TAG, "HEX RX pending: buffered=%zu expected=%u", s_rx.length,
-      (unsigned)read_be16(s_rx.bytes + 2));
+      (unsigned)read_be16(s_rx.bytes + PILLOW_WIRE_FRAME_LENGTH_OFFSET));
   }
   else
   {
@@ -576,5 +655,15 @@ esp_err_t pillow_ble_gatt_init(const uint8_t factory_mac[6])
   ESP_LOGI(TAG, "Custom GATT service queued: %s", PILLOW_BLE_SERVICE_UUID_STR);
   ESP_LOGI(TAG, "BLE device_id=%s", s_device_id);
   ESP_LOGI(TAG, "BLE transport: HEX A5 A5, version=01, CRC-16/CCITT-FALSE");
+  rc = ble_npl_callout_init(&s_fault_timer, nimble_port_get_dflt_eventq(), report_faults, NULL);
+  if (rc != 0)
+  {
+    return ESP_FAIL;
+  }
+  rc = ble_npl_callout_reset(&s_fault_timer, ble_npl_time_ms_to_ticks32(200));
+  if (rc != 0)
+  {
+    return ESP_FAIL;
+  }
   return ESP_OK;
 }

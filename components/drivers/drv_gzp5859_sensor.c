@@ -1,7 +1,7 @@
 /**
  * @file drv_gzp5859_sensor.c
  * @brief GZP5859D八路压力采集实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "drv_i2c.h"

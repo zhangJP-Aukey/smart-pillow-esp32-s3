@@ -1,7 +1,7 @@
 /**
  * @file protocol_parser.c
  * @brief 协议 parser实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "protocol_parser.h"
@@ -27,13 +27,14 @@ static uint16_t read_be16(const uint8_t *p)
  */
 uint16_t pillow_protocol_crc16(const uint8_t *data, size_t length)
 {
-  uint16_t crc = 0xffff; /* crc：CRC。 */
+  uint16_t crc = PILLOW_WIRE_CRC_INITIAL; /* crc：CRC。 */
   for (size_t i = 0; i < length; ++i)
   {
     crc ^= (uint16_t)data[i] << 8;
     for (unsigned bit = 0; bit < 8; ++bit)
     {
-      crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+      crc =
+        (uint16_t)((crc << 1) ^ ((crc & PILLOW_WIRE_CRC_TOP_BIT) ? PILLOW_WIRE_CRC_POLYNOMIAL : 0));
     }
   }
   return crc;
@@ -128,8 +129,9 @@ bool pillow_protocol_decode(
   out->cmd = cmd;
   switch (cmd)
   {
-  case 0x01:
-    if (length != 3 || data[0] < 1 || data[0] > 2 || !data[1] || !data[2])
+  case PILLOW_WIRE_CMD_SET_BASIC:
+    if (length != PILLOW_WIRE_BASIC_BYTES || data[0] < PILLOW_WIRE_SEX_MALE ||
+      data[0] > PILLOW_WIRE_SEX_FEMALE || !data[1] || !data[2])
     {
       return false;
     }
@@ -137,8 +139,10 @@ bool pillow_protocol_decode(
     out->basic.height_cm = data[1];
     out->basic.weight_kg = data[2];
     return true;
-  case 0x02:
-    if (length != 3 || !data[0] || data[1] < 1 || data[1] > 3 || data[2] < 1 || data[2] > 2)
+  case PILLOW_WIRE_CMD_SET_SLEEP:
+    if (length != PILLOW_WIRE_SLEEP_BYTES || !data[0] || data[1] < PILLOW_WIRE_MATTRESS_SOFT ||
+      data[1] > PILLOW_WIRE_MATTRESS_HARD || data[2] < PILLOW_WIRE_POSTURE_SUPINE ||
+      data[2] > PILLOW_WIRE_POSTURE_SIDE)
     {
       return false;
     }
@@ -146,33 +150,37 @@ bool pillow_protocol_decode(
     out->sleep.mattress_firmness = data[1];
     out->sleep.preferred_posture = data[2];
     return true;
-  case 0x03:
+  case PILLOW_WIRE_CMD_QUERY_PRESSURE:
     return length == 0;
-  case 0x04:
-    if (length != 4)
+  case PILLOW_WIRE_CMD_SET_TIME:
+    if (length != PILLOW_WIRE_TIME_BYTES)
     {
       return false;
     }
     out->unix_time_seconds =
       ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) | data[3];
     return true;
-  case 0x05:
+  case PILLOW_WIRE_CMD_SET_NETWORK:
   {
     const uint8_t *cursor = data, *end = data + length; /* cursor：cursor；end：结束。 */
-    if (!read_string(&cursor, end, out->network.ssid, 32, false) ||
-      !read_string(&cursor, end, out->network.password, 64, true) ||
-      !read_string(&cursor, end, out->network.server, 255, false) || end - cursor < 2)
+    if (!read_string(&cursor, end, out->network.ssid, PILLOW_WIRE_SSID_MAX_BYTES, false) ||
+      !read_string(&cursor, end, out->network.password, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) ||
+      !read_string(&cursor, end, out->network.server, PILLOW_WIRE_SERVER_MAX_BYTES, false) ||
+      end - cursor < 2)
     {
       return false;
     }
     out->network.port = read_be16(cursor);
     cursor += 2;
     return out->network.port != 0 &&
-      read_string(&cursor, end, out->network.mqtt_username, 64, true) &&
-      read_string(&cursor, end, out->network.mqtt_password, 64, true) && cursor == end;
+      read_string(
+        &cursor, end, out->network.mqtt_username, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
+      read_string(
+        &cursor, end, out->network.mqtt_password, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
+      cursor == end;
   }
-  case 0x06:
-    if (length != 2 * PILLOW_PRESSURE_CHANNEL_COUNT)
+  case PILLOW_WIRE_CMD_SET_PRESSURE:
+    if (length != PILLOW_WIRE_PRESSURE_VALUE_BYTES * PILLOW_PRESSURE_CHANNEL_COUNT)
     {
       return false;
     }
@@ -181,27 +189,30 @@ bool pillow_protocol_decode(
       out->pressure_pa[i] = read_be16(data + 2 * i);
     }
     return true;
-  case 0x07:
-  case 0x0b:
-  case 0x0c:
-  case 0x0e:
+  case PILLOW_WIRE_CMD_STOP:
+  case PILLOW_WIRE_CMD_QUERY_DEVICE:
+  case PILLOW_WIRE_CMD_QUERY_NETWORK:
+  case PILLOW_WIRE_CMD_QUERY_FAULTS:
     return length == 0;
-  case 0x08:
-    if (length != 1 || data[0] < 1 || data[0] > 2)
+  case PILLOW_WIRE_CMD_SET_MODE:
+    if (length != PILLOW_WIRE_MODE_BYTES || data[0] < PILLOW_WIRE_MODE_MANUAL ||
+      data[0] > PILLOW_WIRE_MODE_AUTO)
     {
       return false;
     }
     out->work_mode = data[0];
     return true;
-  case 0x09:
-    if (length != 1 || (data[0] != 1 && data[0] != 2 && data[0] != 3 && data[0] != 0xff))
+  case PILLOW_WIRE_CMD_QUERY_SETTINGS:
+    if (length != PILLOW_WIRE_QUERY_TYPE_BYTES ||
+      (data[0] != PILLOW_WIRE_QUERY_BASIC && data[0] != PILLOW_WIRE_QUERY_SLEEP &&
+        data[0] != PILLOW_WIRE_QUERY_PRESSURE && data[0] != PILLOW_WIRE_QUERY_ALL))
     {
       return false;
     }
     out->query_type = data[0];
     return true;
-  case 0x0a:
-    if (length != 3 || data[0] > 1)
+  case PILLOW_WIRE_CMD_SET_REPORTING:
+    if (length != PILLOW_WIRE_REPORT_CONFIG_BYTES || data[0] > PILLOW_WIRE_REPORT_ENABLED)
     {
       return false;
     }
@@ -209,13 +220,50 @@ bool pillow_protocol_decode(
     out->reporting.period_ms = read_be16(data + 1);
     if (data[0])
     {
-      return out->reporting.period_ms >= 1000 && out->reporting.period_ms <= 60000;
+      return out->reporting.period_ms >= PILLOW_WIRE_REPORT_MIN_MS &&
+        out->reporting.period_ms <= PILLOW_WIRE_REPORT_MAX_MS;
     }
     else
     {
-      return out->reporting.period_ms == 0;
+      return out->reporting.period_ms == PILLOW_WIRE_REPORT_DISABLED_PERIOD_MS;
     }
   default:
     return false;
   }
+}
+
+/**
+ * @brief 将共用HEX协议载荷编码为完整帧。
+ * @param[in] cmd 命令字。
+ * @param[in] data DATA载荷。
+ * @param[in] length 载荷长度。
+ * @param[out] frame 输出缓冲区。
+ * @param[in] capacity 缓冲区容量。
+ * @return 帧长度，失败返回零。
+ * @note BLE及MQTT使用完全一致的帧布局和CRC。
+ */
+size_t pillow_protocol_encode(
+  uint8_t cmd, const uint8_t *data, size_t length, uint8_t *frame, size_t capacity)
+{
+  if (!frame || (length && !data) ||
+    length > PILLOW_WIRE_FRAME_MAX_BYTES - PILLOW_WIRE_FRAME_OVERHEAD ||
+    capacity < length + PILLOW_WIRE_FRAME_OVERHEAD)
+  {
+    return 0;
+  }
+  size_t total = length + PILLOW_WIRE_FRAME_OVERHEAD; /* 完整帧长度。 */
+  frame[0] = PILLOW_WIRE_FRAME_MAGIC;
+  frame[1] = PILLOW_WIRE_FRAME_MAGIC;
+  frame[PILLOW_WIRE_FRAME_LENGTH_OFFSET] = (uint8_t)(total >> 8);
+  frame[PILLOW_WIRE_FRAME_LENGTH_OFFSET + 1] = (uint8_t)total;
+  frame[PILLOW_WIRE_FRAME_VERSION_OFFSET] = PILLOW_WIRE_FRAME_VERSION;
+  frame[PILLOW_WIRE_FRAME_CMD_OFFSET] = cmd;
+  if (length)
+  {
+    memcpy(frame + PILLOW_WIRE_FRAME_DATA_OFFSET, data, length);
+  }
+  uint16_t crc = pillow_protocol_crc16(frame, total - PILLOW_WIRE_FRAME_CRC_BYTES); /* 帧校验。 */
+  frame[total - PILLOW_WIRE_FRAME_CRC_BYTES] = (uint8_t)(crc >> 8);
+  frame[total - 1] = (uint8_t)crc;
+  return total;
 }

@@ -1,7 +1,7 @@
 /**
  * @file ble_advertising.h
  * @brief BLE 广播接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once

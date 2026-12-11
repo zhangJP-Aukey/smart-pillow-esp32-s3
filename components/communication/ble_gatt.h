@@ -1,7 +1,7 @@
 /**
  * @file ble_gatt.h
  * @brief BLE gatt接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
-#include "pillow_config.h"
+#include "pressure_data.h"
 
 /* Register the custom profile before starting the NimBLE host task. */
 /**
@@ -63,6 +63,7 @@ typedef esp_err_t (*pillow_ble_command_handler_t)(
 void pillow_ble_gatt_set_command_handler(pillow_ble_command_handler_t handler);
 
 /* Host-task-only uplink sender: 80=1B, 81/82=17B, 83=3B payload.
+ * Also supports 84 fault-query results and 85=4B fault events.
  * Caller supplies protocol data bytes (multi-byte values big endian).
  * Adds header/length/version/CRC and fragments by ATT MTU. Returns NimBLE rc.
  * Business code must provide real state and schedule 82 at 1 Hz when ready;

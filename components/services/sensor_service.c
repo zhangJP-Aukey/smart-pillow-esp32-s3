@@ -1,11 +1,12 @@
 /**
  * @file sensor_service.c
  * @brief 传感器 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "pillow_services.h"
 #include "sensor_service.h"
+#include "fault_report.h"
 #include "imu_service.h"
 #include "boot_fill.h"
 #include "drv_gzp5859_sensor.h"
@@ -43,6 +44,7 @@ esp_err_t sensor_service_init(void)
   }
   esp_err_t err = drv_pressure_init(); /* err：错误码。 */
   s_driver_ready = err == ESP_OK;
+  fault_report_set(REPORT_PRESSURE_SENSOR, 0, !s_driver_ready);
   s_last_init_error = err;
   s_retry_after_us = esp_timer_get_time() + 1000000;
   return err;
@@ -78,6 +80,7 @@ void sensor_service_poll(void)
     }
     s_last_init_error = err;
     s_driver_ready = err == ESP_OK;
+    fault_report_set(REPORT_PRESSURE_SENSOR, 0, !s_driver_ready);
     s_retry_after_us = esp_timer_get_time() + 1000000;
   }
   pillow_pressure_frame_t frame;       /* frame：帧。 */
@@ -114,8 +117,10 @@ esp_err_t sensor_service_get_pressure_frame(pillow_pressure_frame_t *out)
   for (unsigned i = 0; i < PILLOW_PRESSURE_COUNT; ++i)
   {
     if (out->channel[i].valid &&
-      (out->channel[i].acquired_us <= 0 || out->channel[i].acquired_us > now ||
-        now - out->channel[i].acquired_us > (int64_t)CONFIG_PILLOW_SNAPSHOT_MAX_AGE_MS * 1000))
+      (out->channel[i].acquired_us <= 0      /*没有有效的采样时间戳*/
+        || out->channel[i].acquired_us > now /*采样时间在“未来”，时间戳不合理*/
+        || now - out->channel[i].acquired_us >
+          (int64_t)CONFIG_PILLOW_SNAPSHOT_MAX_AGE_MS * 1000)) /*距离采样已超过 1 秒，数据过期*/
     {
       out->channel[i].valid = false;
       out->channel[i].error = PRESSURE_STALE;

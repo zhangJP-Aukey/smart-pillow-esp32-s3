@@ -1,7 +1,7 @@
 /**
  * @file storage_service.c
  * @brief 存储 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "storage_service.h"

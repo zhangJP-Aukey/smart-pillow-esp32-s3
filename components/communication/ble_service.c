@@ -1,7 +1,7 @@
 /**
  * @file ble_service.c
  * @brief BLE 服务实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "communication.h"

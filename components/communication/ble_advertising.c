@@ -1,7 +1,7 @@
 /**
  * @file ble_advertising.c
  * @brief BLE 广播实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "ble_advertising.h"

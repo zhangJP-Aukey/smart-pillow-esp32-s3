@@ -1,7 +1,7 @@
 /**
  * @file uart_acquisition.c
  * @brief uart 采集实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "uart_acquisition.h"

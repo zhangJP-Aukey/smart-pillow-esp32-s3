@@ -1,7 +1,7 @@
 /**
  * @file diagnostics.c
  * @brief 诊断实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "diagnostics.h"
@@ -51,7 +51,7 @@ void diagnostics_boot(void)
   ESP_LOGI("diag", "app_data=%s PCB_confirmed=%d physical_safe_confirmed=%d power_inhibited=%d",
     data ? "present" : "MISSING", board_get_config()->pcb_identity_confirmed,
     board_physical_safe_confirmed(), board_power_inhibited());
-  diagnostics_report();
+  // diagnostics_report();
 }
 
 /**
@@ -61,7 +61,7 @@ void diagnostics_boot(void)
  */
 void diagnostics_report(void)
 {
-#if 0
+#if 1
   pillow_device_snapshot_t snapshot; /* snapshot：快照。 */
   if (device_state_snapshot(&snapshot))
   {

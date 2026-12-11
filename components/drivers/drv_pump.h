@@ -1,10 +1,36 @@
 /**
  * @file drv_pump.h
  * @brief 泵接口声明。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #pragma once
+
+#include "board_init.h"
+
+/* 本驱动统一维护的硬件映射与参数；保留原有参数名及验证状态。 */
+/* 用户指定的波形测试目标；不表示压电泵工作点已经过实机验证。 */
+#define BOARD_PUMP_FREQUENCY_HZ 20000U
+/* 沿用 10 MHz 计时分辨率；20 kHz 对应 500 tick，每半周期 250 tick。 */
+#define BOARD_PUMP_RESOLUTION_HZ 10000000U
+/* 驱动明确使用 ADC_BITWIDTH_12，原始码范围为 0..4095。 */
+#define BOARD_PUMP_ADC_MAX_RAW 4095
+/* V0.0.4 第 7 页：NTC 接 3.3 V，R101 下拉，温度升高时采样电压升高。 */
+#define BOARD_PUMP_TEMPERATURE_HOT_ABOVE true
+/* 用户指定此次仅测上电自动充气，跳过电流及温度 ADC。 */
+#define BOARD_PUMP_SKIP_ADC_MONITORING true
+/* 用户明确授权：临时放行候选泵阀，不修改 BOARD_CANDIDATE 或各验证标志。 */
+#define BOARD_POWER_BRINGUP_ENABLED true
+/* 用户指定 2 us 硬件死区；尚未经本板门极波形验证。 */
+#define BOARD_PUMP_DEADTIME_NS 2000U
+/* 联调候选：升压使能后等待 100 ms；不代表已测得母线稳定。 */
+#define BOARD_PUMP_POWER_SETTLE_MS 100U
+/* 联调软件轮询期限：超过 100 ms 未推进时进入故障关断。 */
+#define BOARD_PUMP_POLL_TIMEOUT_MS 100U
+/* 用户指定每路最多运行 60 s，包含供电等待；期限到达按故障处理。 */
+#define BOARD_PUMP_MAX_RUN_MS 60000U
+/* Boost_EN 同时驱动辅助泵；本次放行包含该共用输出。 */
+#define BOARD_PUMP_AUXILIARY_ALLOWED true
 
 /* Matrix Airbag Pillow V0.0.4 schematic. Edit physical pins here. */
 #define DRV_PUMP_L_PWM_GPIO 39
@@ -14,7 +40,6 @@
 #define DRV_PUMP_BOOST_EN_GPIO 45
 #define DRV_PUMP_VRM_PWM_GPIO 11
 
-#include "board_init.h"
 
 /* Pump electrical parameters are provided by this driver. Zero means not characterized,
  * never a request to select an assumed safe value. ADC limits are measured
@@ -81,10 +106,9 @@ typedef struct
 
 typedef struct
 {
-  drv_pump_state_t state; /* state：状态。 */
-  uint32_t faults;        /* faults：故障集合。 */
-  bool mock,
-    outputs_commanded_off; /* mock：模拟；outputs_commanded_off：输出集合 命令状态 关闭。 */
+  drv_pump_state_t state;     /* state：状态。 */
+  uint32_t faults;            /* faults：故障集合。 */
+  bool outputs_commanded_off; /* outputs_commanded_off：输出集合 命令状态 关闭。 */
   uint32_t frequency_millihz, period_ticks,
     deadtime_ticks; /* frequency_millihz：频率 毫赫兹；period_ticks：周期 计数；deadtime_ticks：死区
                        计数。 */
@@ -135,7 +159,7 @@ esp_err_t drv_pump_trip(void);
  */
 esp_err_t drv_pump_clear_fault(void);
 /**
- * @brief 由资源所有者关闭并释放泵硬件或模拟后端，清除所有者和驱动状态。
+ * @brief 由资源所有者关闭并释放泵硬件资源，清除所有者和驱动状态。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
@@ -147,33 +171,6 @@ esp_err_t drv_pump_deinit(void);
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t drv_pump_get_status(drv_pump_status_t *out);
-
-/* Explicit simulation, never allocates GPIO/ADC/MCPWM. Parameters are a driver-shaped
- * synthetic test fixture, never an override for the real hardware configuration.
- * Caller refreshes timestamp_us to simulate acquisition freshness. */
-/**
- * @brief 使用调用方提供的模拟参数初始化泵状态机，不创建真实 MCPWM 或 ADC 外设。
- * @param[in] simulation simulation。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_init_mock(const drv_pump_config_t *simulation);
-/**
- * @brief 在模拟模式下注入电流温度样本和读取错误，供状态机保护测试使用。
- * @param[in] sample 样本。
- * @param[in] read_error 读取 错误。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_mock_feedback(const drv_pump_feedback_t *sample, esp_err_t read_error);
-/**
- * @brief 在模拟模式下注入启动操作及关断错误，供后端异常路径测试使用。
- * @param[in] operation_error 操作 错误。
- * @param[in] shutdown_error 关断 错误。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t drv_pump_mock_backend_error(esp_err_t operation_error, esp_err_t shutdown_error);
 
 /**
  * @brief 提供候选 PWM、桥臂及 ADC 映射配置；死区和保护参数保留待验证状态。

@@ -1,10 +1,12 @@
 /**
  * @file framework_tasks.c
  * @brief 框架 任务集合实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "pillow_services.h"
+#include "drv_rgb.h"
+#include "drv_buzzer.h"
 #include "pillow_drivers.h"
 #include "pillow_algorithm.h"
 #include "task_manager.h"
@@ -16,6 +18,8 @@
 #include "boot_fill.h"
 #include "pressure_target.h"
 #include "uart_acquisition.h"
+#include "adc_service.h"
+#include "fault_mapping.h"
 #include "esp_log.h"
 
 /**
@@ -41,6 +45,19 @@ static void framework_task(void *arg)
      * Drivers enforce qualification or the explicitly authorized bring-up mode. */
     esp_err_t err = boot_fill_init(); /* err：错误码。 */
     ESP_LOGI("framework", "startup fill owner init=%s", esp_err_to_name(err));
+  }
+  if (id == PILLOW_TASK_UI)
+  {
+    /* Core1 UI任务登记蜂鸣器唯一所有者，初始化后保持关闭。 */
+    esp_err_t err = drv_buzzer_init(); /* 蜂鸣器资源初始化结果。 */
+    if (err == ESP_OK)
+    {
+      ESP_LOGI("framework", "buzzer owner init=ESP_OK; output off");
+    }
+    else
+    {
+      ESP_LOGE("framework", "buzzer owner init failed: %s", esp_err_to_name(err));
+    }
   }
   for (;;)
   {
@@ -76,11 +93,12 @@ static void framework_task(void *arg)
     else if (id == PILLOW_TASK_ACTUATOR)
     {
       boot_fill_poll();
+      fault_mapping_poll();
     }
-    else if (id == PILLOW_TASK_DIAGNOSTICS)
+    /*else if (id == PILLOW_TASK_DIAGNOSTICS)
     {
       diagnostics_report();
-    }
+    }*/
     else if (id == PILLOW_TASK_PRESSURE)
     {
       sensor_service_poll();
@@ -89,6 +107,14 @@ static void framework_task(void *arg)
       {
         uart_acquisition_publish(&snapshot, boot_fill_sampling_state());
       }
+    }
+    else if (id == PILLOW_TASK_UI)
+    {
+      drv_rgb_poll();
+    }
+    else if (id == PILLOW_TASK_ADC)
+    {
+      adc_service_poll();
     }
     else if (id == PILLOW_TASK_IMU)
     {
@@ -121,6 +147,10 @@ static void framework_task(void *arg)
  */
 esp_err_t pillow_services_start(void)
 {
+  /* 在并发任务启动前创建ADC锁和唯一ADC1，采集任务在Core1运行。 */
+  esp_err_t adc_status = adc_service_init(); /* 资源失败仍允许通信启动并由ADC任务重试。 */
+  ESP_LOGI(
+    "framework", "ADC1 init=%s; calibration status is per-channel", esp_err_to_name(adc_status));
   esp_err_t uart_status = pressure_target_init(); /* 先建立跨核目标队列。 */
   if (uart_status == ESP_OK)
   {
@@ -132,17 +162,18 @@ esp_err_t pillow_services_start(void)
   }
   /* Sensor initialization has a defined order, never C argument-evaluation order. */
   esp_err_t sensor_status = pillow_sensor_service_init(); /* sensor_status：传感器 状态。 */
-  ESP_LOGI("framework", "sensor=%s valve=%s pump=%s airbag=%s safety=%s storage=%s algorithm=%s",
+  ESP_LOGI("framework", "sensor=%s valve=%s pump=%s safety=%s storage=%s algorithm=%s",
     esp_err_to_name(sensor_status), esp_err_to_name(pillow_valve_service_init()),
-    esp_err_to_name(pillow_pump_service_init()), esp_err_to_name(pillow_airbag_service_init()),
-    esp_err_to_name(pillow_safety_service_init()), esp_err_to_name(pillow_storage_service_init()),
-    esp_err_to_name(pillow_algorithm_init()));
+    esp_err_to_name(pillow_pump_service_init()), esp_err_to_name(pillow_safety_service_init()),
+    esp_err_to_name(pillow_storage_service_init()), esp_err_to_name(pillow_algorithm_init()));
   ESP_LOGI("framework",
     "I2C/GZP init=%s; QMA6100P starts on Core1; pump/valve controlled by actuator_owner; host UART on Core0",
     esp_err_to_name(sensor_status));
   for (int i = 0; i < PILLOW_TASK_COUNT; ++i)
   {
-    if (i == PILLOW_TASK_NETWORK || i == PILLOW_TASK_BLE || i == PILLOW_TASK_HOST_UART)
+    /* 周期诊断主体已停用，不分配空任务；启动诊断仍由 app_main 执行。 */
+    if (i == PILLOW_TASK_NETWORK || i == PILLOW_TASK_BLE || i == PILLOW_TASK_HOST_UART ||
+      i == PILLOW_TASK_DIAGNOSTICS)
     {
       continue;
     }

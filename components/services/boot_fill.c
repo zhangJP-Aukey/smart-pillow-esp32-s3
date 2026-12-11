@@ -1,10 +1,11 @@
 /**
  * @file boot_fill.c
  * @brief 启动 充气实现。
- * @author Pillow 项目维护者
+ * @author zhang
  * @date 2026-12-08
  */
 #include "boot_fill.h"
+#include "fault_report.h"
 #include "pressure_target.h"
 #include "drv_pump.h"
 #include "drv_valve.h"
@@ -81,6 +82,15 @@ static esp_err_t stop_outputs(void)
  */
 static void fail(esp_err_t err, const char *reason)
 {
+  if (err == ESP_ERR_TIMEOUT)
+  {
+    uint8_t channel = 0; /* 无法定位时报告设备级调节流程超时。 */
+    if (s_status.channel < PILLOW_PRESSURE_COUNT)
+    {
+      channel = s_status.channel + 1;
+    }
+    fault_report_set(REPORT_ACTION_TIMEOUT, channel, true);
+  }
   s_status.state = BOOT_FILL_FAULT;
   s_status.error = err;
   (void)stop_outputs();
