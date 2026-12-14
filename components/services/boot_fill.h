@@ -81,3 +81,26 @@ bool boot_fill_allows_zero_calibration(void);
  * @note 只读查询，不访问泵阀硬件。
  */
 int boot_fill_sampling_state(void);
+
+/**
+ * @brief Latch maintenance; only the Core1 owner stops pump and valves.
+ * @return None.
+ * @note Remains latched after OTA failure; this is not physical feedback.
+ */
+void boot_fill_request_maintenance(void);
+/**
+ * @brief Read the owner shutdown acknowledgement.
+ * @return ESP_OK, ESP_ERR_NOT_FINISHED, or shutdown error.
+ */
+esp_err_t boot_fill_maintenance_status(void);
+/**
+ * @brief Read maintenance latch for rejecting new control requests.
+ * @return True while maintenance is requested.
+ */
+bool boot_fill_maintenance_requested(void);
+/**
+ * @brief Allow new targets after successful first-boot verification.
+ * @return None.
+ * @note Does not restart automatic startup inflation.
+ */
+void boot_fill_release_maintenance(void);

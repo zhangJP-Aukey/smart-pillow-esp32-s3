@@ -126,3 +126,10 @@ config PILLOW_STORAGE_PRIORITY
     default 13
 
 endmenu
+
+menu "Pillow LAN HTTP OTA"
+config PILLOW_OTA_TIMEOUT_SECONDS
+    int "Maximum OTA transfer duration (seconds)"
+    range 30 3600
+    default 600
+endmenu

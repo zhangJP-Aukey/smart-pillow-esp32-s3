@@ -27,12 +27,69 @@ _Static_assert(PILLOW_BOOT_FILL_OFFSET_PA <= INT32_MAX - PILLOW_BOOT_FILL_TARGET
 
 static boot_fill_status_t s_status, s_published; /* s_status：状态；s_published：已发布快照。 */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED; /* s_lock：锁。 */
-static TaskHandle_t s_owner;                               /* s_owner：所有者。 */
+static bool s_maintenance;          /* Cross-core maintenance latch, protected by s_lock. */
+static esp_log_level_t s_adc_level; /* 维护结束时恢复进入维护前的ADC日志等级。 */
+static esp_err_t s_maintenance_result = ESP_ERR_NOT_FINISHED; /* Owner acknowledgement. */
+static TaskHandle_t s_owner;                                  /* s_owner：所有者。 */
 static int64_t s_deadline_us, s_next_us,
   s_retry_us; /* s_deadline_us：截止时间 微秒；s_next_us：下次 微秒；s_retry_us：重试 微秒。 */
 static uint32_t s_run_limit_ms; /* s_run_limit_ms：运行 限制 毫秒。 */
 static bool s_pump_ready,
   s_valves_ready; /* s_pump_ready：泵 就绪标志；s_valves_ready：valves 就绪标志。 */
+
+/**
+ * @brief Latch maintenance without accessing hardware from another core.
+ * @return None.
+ */
+void boot_fill_request_maintenance(void)
+{
+  /* 仅OTA服务串行请求维护，重复请求不得覆盖原日志等级。 */
+  if (!boot_fill_maintenance_requested())
+  {
+    s_adc_level = esp_log_level_get("adc");
+    esp_log_level_set("adc", ESP_LOG_NONE);
+  }
+  portENTER_CRITICAL(&s_lock);
+  s_maintenance = true;
+  s_maintenance_result = ESP_ERR_NOT_FINISHED;
+  portEXIT_CRITICAL(&s_lock);
+}
+
+/**
+ * @brief Copy maintenance state under the cross-core lock.
+ * @return True while maintenance is requested.
+ */
+bool boot_fill_maintenance_requested(void)
+{
+  portENTER_CRITICAL(&s_lock);
+  bool requested = s_maintenance; /* Consistent cross-core snapshot. */
+  portEXIT_CRITICAL(&s_lock);
+  return requested;
+}
+
+/**
+ * @brief Copy shutdown acknowledgement.
+ * @return Owner shutdown result or pending status.
+ */
+esp_err_t boot_fill_maintenance_status(void)
+{
+  portENTER_CRITICAL(&s_lock);
+  esp_err_t result = s_maintenance_result; /* Shutdown result snapshot. */
+  portEXIT_CRITICAL(&s_lock);
+  return result;
+}
+
+/**
+ * @brief Allow new requests after first-boot software self-test passes.
+ * @return None.
+ */
+void boot_fill_release_maintenance(void)
+{
+  esp_log_level_set("adc", s_adc_level);
+  portENTER_CRITICAL(&s_lock);
+  s_maintenance = false;
+  portEXIT_CRITICAL(&s_lock);
+}
 
 /**
  * @brief 在临界区内发布启动充气状态，供其他任务查询通道进度及故障结果。
@@ -253,6 +310,31 @@ void boot_fill_poll(void)
 {
   if (!s_owner || s_owner != xTaskGetCurrentTaskHandle())
   {
+    return;
+  }
+  if (boot_fill_maintenance_requested())
+  {
+    pressure_target_cancel_for_maintenance();
+    esp_err_t result = stop_outputs(); /* Shutdown by the existing hardware owner. */
+    drv_pump_status_t pump;            /* 泵驱动发布的停机状态。 */
+    drv_valve_status_t valve;          /* 阀驱动发布的关断命令掩码。 */
+    if (result == ESP_OK &&
+      (!s_pump_ready || !s_valves_ready || drv_pump_get_status(&pump) != ESP_OK ||
+        !pump.outputs_commanded_off || pump.state != DRV_PUMP_STOPPED ||
+        drv_valve_get_status(&valve) != ESP_OK || !valve.initialized || valve.faulted ||
+        valve.commanded_mask != 0))
+    {
+      result = ESP_ERR_INVALID_STATE;
+    }
+    /* Keep inhibited state intact so repeated polls retain its qualification. */
+    if (s_status.state != BOOT_FILL_INHIBITED)
+    {
+      s_status.state = BOOT_FILL_DONE;
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_maintenance_result = result;
+    portEXIT_CRITICAL(&s_lock);
+    publish();
     return;
   }
   int64_t now = esp_timer_get_time(); /* now：当前时间。 */

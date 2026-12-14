@@ -201,7 +201,7 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
   portENTER_CRITICAL(&s_lock);
   bool ready = s_owner != NULL; /* 所有者绑定完成后方可接收命令。 */
   portEXIT_CRITICAL(&s_lock);
-  if (!ready)
+  if (!ready || boot_fill_maintenance_requested())
   {
     return ESP_ERR_INVALID_STATE;
   }
@@ -438,4 +438,28 @@ bool pressure_target_poll(void)
     (long)s_request.target_pa[s_channel], (long)s_cutoff_pa,
     s_inflate ? "INFLATE" : (PILLOW_ENABLE_ACTIVE_DEFLATE ? "EXTRACT" : "VENT"), s_use_pump);
   return true;
+}
+
+/**
+ * @brief Terminate targets without introducing another actuator owner.
+ * @return None.
+ * @note Reserved result slots remain valid until consumed by the UART task.
+ */
+void pressure_target_cancel_for_maintenance(void)
+{
+  if (!s_owner || xTaskGetCurrentTaskHandle() != s_owner)
+  {
+    return;
+  }
+  if (s_active)
+  {
+    s_active = false;
+    report("OUTPUT_ERROR");
+  }
+  while (xQueueReceive(s_requests, &s_request, 0) == pdTRUE)
+  {
+    report("OUTPUT_ERROR");
+  }
+  s_taken = true;
+  publish_state(-1);
 }

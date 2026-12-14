@@ -12,6 +12,7 @@
 #include "pillow_services.h"
 #include "communication.h"
 #include "mqtt_service.h"
+#include "pillow_version.h"
 #include "esp_log.h"
 
 /**
@@ -22,23 +23,25 @@
 void app_main(void)
 {
   /* Check board safety policy before startup; drivers enforce qualification. */
+  ESP_LOGI("app main start", "%s", PILLOW_FW_VERSION_STRING);
   esp_err_t err = board_safe_init(); /* err：错误码。 */
   if (err != ESP_OK)
   {
     ESP_LOGE("main", "Board safety initialization failed");
+    pillow_ota_startup_failed();
     return;
   }
   if ((err = board_init()) != ESP_OK || (err = event_manager_init()) != ESP_OK ||
     (err = device_state_init()) != ESP_OK || (err = task_manager_init()) != ESP_OK ||
-    (err = pillow_services_start()) != ESP_OK || (err = pillow_mqtt_init()) != ESP_OK ||
-    (err = pillow_ble_service_init()) != ESP_OK)
+    (err = pillow_ota_service_init()) != ESP_OK || (err = pillow_services_start()) != ESP_OK ||
+    (err = pillow_mqtt_init()) != ESP_OK || (err = pillow_ble_service_init()) != ESP_OK)
   {
     ESP_LOGE(
       "main", "Startup failed: %s; task startup barrier remains closed", esp_err_to_name(err));
     task_manager_abort_startup();
+    pillow_ota_startup_failed();
     return;
   }
   diagnostics_boot();
   task_manager_release();
-  ESP_LOGI("main", "V0.2 dual-core framework ready; pump/valve qualification checked by drivers");
 }

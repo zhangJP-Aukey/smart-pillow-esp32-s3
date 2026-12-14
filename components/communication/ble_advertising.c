@@ -5,6 +5,7 @@
  * @date 2026-12-08
  */
 #include "ble_advertising.h"
+#include "ota_service.h"
 #include "ble_gatt.h"
 #include "ble_security.h"
 #include "device_state.h"
@@ -80,6 +81,9 @@ static void advertise(void)
     return;
   }
   ESP_LOGI(TAG, "Connectable advertising started: name=%s interval=100..150 ms", s_name);
+#if PILLOW_OTA_BOOT_TEST
+  pillow_ota_test_ble_started();
+#endif
 }
 
 /**

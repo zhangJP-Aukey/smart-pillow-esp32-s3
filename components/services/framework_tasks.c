@@ -149,8 +149,7 @@ esp_err_t pillow_services_start(void)
 {
   /* 在并发任务启动前创建ADC锁和唯一ADC1，采集任务在Core1运行。 */
   esp_err_t adc_status = adc_service_init(); /* 资源失败仍允许通信启动并由ADC任务重试。 */
-  ESP_LOGI(
-    "framework", "ADC1 init=%s; calibration status is per-channel", esp_err_to_name(adc_status));
+  ESP_LOGI("adc", "ADC1 init=%s; calibration status is per-channel", esp_err_to_name(adc_status));
   esp_err_t uart_status = pressure_target_init(); /* 先建立跨核目标队列。 */
   if (uart_status == ESP_OK)
   {
@@ -173,7 +172,7 @@ esp_err_t pillow_services_start(void)
   {
     /* 周期诊断主体已停用，不分配空任务；启动诊断仍由 app_main 执行。 */
     if (i == PILLOW_TASK_NETWORK || i == PILLOW_TASK_BLE || i == PILLOW_TASK_HOST_UART ||
-      i == PILLOW_TASK_DIAGNOSTICS)
+      i == PILLOW_TASK_DIAGNOSTICS || i == PILLOW_TASK_OTA)
     {
       continue;
     }

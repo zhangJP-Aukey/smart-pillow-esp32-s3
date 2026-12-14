@@ -5,6 +5,7 @@
  * @date 2026-12-08
  */
 #include "mqtt_service.h"
+#include "ota_service.h"
 #include "drv_rgb.h"
 #include "task_manager.h"
 #include "fault_report.h"
@@ -70,9 +71,9 @@ static atomic_bool wifi_reconnect_allowed; /* wifi_reconnect_allowed：WiFi reco
 static bool wifi_driver_started;           /* Network worker owns start/stop calls. */
 static atomic_uint session;                /* session：会话。 */
 static unsigned long tx_count, tx_enqueued, tx_failed,
-  tx_skipped; /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
-                失败标志；tx_skipped：发送 skipped。 */
-static bool reporting = true;                                   /* reporting：报告。 */
+  tx_skipped;                 /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
+                                失败标志；tx_skipped：发送 skipped。 */
+static bool reporting = true; /* reporting：报告。 */
 static uint16_t report_ms = 1000;                               /* report_ms：报告 毫秒。 */
 static int64_t next_report;                                     /* next_report：下次 报告。 */
 static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED; /* report_lock：报告 锁。 */
@@ -529,6 +530,10 @@ static esp_err_t connect_network(const network_t *n)
     atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_FAILED);
     return ESP_ERR_TIMEOUT;
   }
+#if PILLOW_OTA_BOOT_TEST
+  /* OTA测试仅需Wi-Fi，不建立MQTT连接，也不保存测试凭据。 */
+  return ESP_OK;
+#endif
   esp_mqtt_client_config_t cfg = {
     .broker.address.hostname = n->server,
     .broker.address.port = n->port,
@@ -599,6 +604,12 @@ static bool wait_published(int message_id)
  */
 static void reconfigure(const job_t *job)
 {
+#if PILLOW_OTA_BOOT_TEST
+  /* 测试期间禁止外部配网抢占指定路由器，也不进入NVS保存分支。 */
+  result(PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+  xSemaphoreGive(config_slot);
+  return;
+#endif
   /* For MQTT changes preserve the old connection until accepted is PUBACKed. */
   if (job->from_mqtt)
   {
@@ -788,6 +799,18 @@ static void process_frame(const job_t *job)
 static void worker(void *arg)
 {
   (void)arg;
+#if PILLOW_OTA_BOOT_TEST
+  /* 仍由原网络任务独占Wi-Fi配置；必须等BLE真正启动广播后再连接。 */
+  while (!pillow_ota_test_ble_ready())
+  {
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  network_t test_network = { 0 }; /* RAM中的临时Wi-Fi配置，不读取或覆盖NVS。 */
+  strcpy(test_network.ssid, PILLOW_OTA_TEST_WIFI_SSID);
+  strcpy(test_network.password, PILLOW_OTA_TEST_WIFI_PASSWORD);
+  esp_err_t test_err = connect_network(&test_network); /* 原网络所有者执行连接。 */
+  ESP_LOGI(TAG, "OTA test Wi-Fi startup: %s", esp_err_to_name(test_err));
+#else
   if (store_network(&active, false) == ESP_OK && valid_network(&active))
   {
     have_active = true;
@@ -801,6 +824,7 @@ static void worker(void *arg)
   {
     ESP_LOGI(TAG, "No saved network; waiting for BLE CMD 0x05");
   }
+#endif
   job_t job; /* job：作业。 */
   for (;;)
   {
@@ -901,8 +925,7 @@ esp_err_t pillow_mqtt_init(void)
   uint8_t mac[6]; /* mac：mac。 */
   /* Use the same Bluetooth interface MAC as the BLE advertising identity. */
   ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_BT), TAG, "Bluetooth MAC");
-  snprintf(device_id, sizeof(device_id), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
-    mac[4], mac[5]);
+  snprintf(device_id, sizeof(device_id), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],mac[4], mac[5]);
   snprintf(client_id, sizeof(client_id), "pillow_%s", device_id);
   snprintf(down_topic, sizeof(down_topic), "pillow/down/%s", device_id);
   snprintf(up_topic, sizeof(up_topic), "pillow/up/%s", device_id);
@@ -919,6 +942,11 @@ esp_err_t pillow_mqtt_init(void)
  */
 esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command)
 {
+#if PILLOW_OTA_BOOT_TEST
+  /* 测试入口独占网络，不接受APP覆盖RAM中的测试配网。 */
+  (void)command;
+  return ESP_ERR_INVALID_STATE;
+#endif
   if (!command || command->cmd != PILLOW_WIRE_CMD_SET_NETWORK || !valid_network(&command->network))
   {
     return ESP_ERR_INVALID_ARG;

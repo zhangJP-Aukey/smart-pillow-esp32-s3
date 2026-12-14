@@ -71,3 +71,10 @@ bool pressure_target_poll(void);
  * @note 跨核只读查询，通过临界区复制状态。
  */
 int pressure_target_sampling_state(void);
+
+/**
+ * @brief Terminate active and queued targets using existing OUTPUT_ERROR results.
+ * @return None.
+ * @note Core1 owner only; boot_fill maintenance branch performs shutdown.
+ */
+void pressure_target_cancel_for_maintenance(void);
