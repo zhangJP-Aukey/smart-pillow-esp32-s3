@@ -166,13 +166,13 @@ esp_err_t pillow_services_start(void)
     esp_err_to_name(pillow_pump_service_init()), esp_err_to_name(pillow_safety_service_init()),
     esp_err_to_name(pillow_storage_service_init()), esp_err_to_name(pillow_algorithm_init()));
   ESP_LOGI("framework",
-    "I2C/GZP init=%s; QMA6100P starts on Core1; pump/valve controlled by actuator_owner; host UART on Core0",
+    "I2C/pressure init=%s; QMA6100P starts on Core1; pump/valve controlled by actuator_owner; host UART on Core0",
     esp_err_to_name(sensor_status));
   for (int i = 0; i < PILLOW_TASK_COUNT; ++i)
   {
     /* 周期诊断主体已停用，不分配空任务；启动诊断仍由 app_main 执行。 */
     if (i == PILLOW_TASK_NETWORK || i == PILLOW_TASK_BLE || i == PILLOW_TASK_HOST_UART ||
-      i == PILLOW_TASK_DIAGNOSTICS || i == PILLOW_TASK_OTA)
+      i == PILLOW_TASK_DIAGNOSTICS || i == PILLOW_TASK_OTA || i == PILLOW_TASK_OTA_REPORT)
     {
       continue;
     }

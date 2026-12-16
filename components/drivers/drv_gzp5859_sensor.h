@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define GZP5859D_C_ADD  0x58
+
 /* GZP5859D-C V1.2 p18: exact 24-bit sign extension, including 0x800000. */
 /**
  * @brief 截取原始值低 24 位并进行二进制补码符号扩展，返回有符号压力码。

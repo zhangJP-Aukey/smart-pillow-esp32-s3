@@ -9,6 +9,7 @@
 #include "pressure_target.h"
 #include "drv_pump.h"
 #include "drv_valve.h"
+#include "board_pressure.h"
 #include "sensor_service.h"
 #include "pressure_data.h"
 #include "sdkconfig.h"
@@ -16,6 +17,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <inttypes.h>
 #include <limits.h>
 
 _Static_assert(PILLOW_PRESSURE_COUNT == 8, "Boot fill requires eight pressure channels");
@@ -142,7 +144,7 @@ static void fail(esp_err_t err, const char *reason)
   if (err == ESP_ERR_TIMEOUT)
   {
     uint8_t channel = 0; /* 无法定位时报告设备级调节流程超时。 */
-    if (s_status.channel < PILLOW_PRESSURE_COUNT)
+    if (s_status.channel < BOARD_ZONE_COUNT)
     {
       channel = s_status.channel + 1;
     }
@@ -288,18 +290,153 @@ esp_err_t boot_fill_init(void)
     return err;
   }
   s_status.state = BOOT_FILL_WAIT;
+#ifndef PILLOW_G1_CYCLE_TEST
   err = pressure_target_bind_owner();
   if (err != ESP_OK)
   {
     fail(err, "target owner binding");
     return err;
   }
+#endif
   s_deadline_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS * 1000;
   publish();
-  ESP_LOGI("boot_fill", "G1..G8 target=%dPa offset=%dPa cutoff=%dPa; wait initial pressures",
+#ifdef PILLOW_G1_CYCLE_TEST
+  ESP_LOGI("boot_fill", "G1 cycle 5000/1000/5000/500Pa, OFF 10s");
+#else
+  ESP_LOGI("boot_fill", "enabled zones target=%dPa offset=%dPa cutoff=%dPa; wait initial pressures",
     PILLOW_BOOT_FILL_TARGET_PA, PILLOW_BOOT_FILL_OFFSET_PA, PILLOW_BOOT_FILL_STOP_PA);
+#endif
   return ESP_OK;
 }
+
+#ifdef PILLOW_G1_CYCLE_TEST
+/**
+ * @brief 在原执行器任务内循环充气、自然放气、充气和抽气。
+ * @param[in] pump 当前泵状态。
+ * @return 无返回值。
+ * @note 每次关断后等待十秒，阀切换后仅使用新样本。
+ */
+static void cycle_poll(const drv_pump_status_t *pump)
+{
+  static unsigned step;            /* 四个动作的循环序号。 */
+  static const drv_valve_route_t routes[] = { DRV_VALVE_ROUTE_INFLATE, DRV_VALVE_ROUTE_VENT,
+    DRV_VALVE_ROUTE_INFLATE, DRV_VALVE_ROUTE_EXTRACT }; /* 按测试顺序选择气路。 */
+  const int32_t fill_pa = 5000; /* 两次充气的截止压力，单位 Pa。 */
+  const int32_t targets[] = { fill_pa, 1000, fill_pa, 500 }; /* 各动作截止压力，单位 Pa。 */
+  static const char *const names[] = { "fill", "vent", "fill", "extract" }; /* 日志动作名。 */
+  pillow_pressure_frame_t frame;                                            /* 当前压力帧。 */
+  esp_err_t err = sensor_service_get_pressure_frame(&frame);                /* 采集或控制结果。 */
+  int64_t now = esp_timer_get_time();                                       /* 当前微秒时间。 */
+  bool waiting = s_status.state == BOOT_FILL_WAIT;                          /* 首次等待有效采样。 */
+  if (now >= s_deadline_us)
+  {
+    fail(ESP_ERR_TIMEOUT, "cycle phase timeout");
+    return;
+  }
+  if (err != ESP_OK || !fresh(&frame, 0, now))
+  {
+    if (!waiting)
+    {
+      fail(ESP_ERR_INVALID_STATE, "cycle G1 stale");
+    }
+    return;
+  }
+  const pillow_pressure_sample_t *sample = &frame.channel[0]; /* U3 新鲜样本。 */
+  bool active = s_status.state == BOOT_FILL_ACTIVE;           /* 当前泵已请求运行。 */
+  if (active ? (pump->state != DRV_PUMP_STARTING && pump->state != DRV_PUMP_RUNNING) :
+              (pump->state != DRV_PUMP_STOPPED || !pump->outputs_commanded_off))
+  {
+    fail(ESP_ERR_INVALID_STATE, "cycle pump mismatch");
+    return;
+  }
+  if (waiting || s_status.state == BOOT_FILL_SETTLE)
+  {
+    if (waiting)
+    {
+      pillow_zero_status_t zero; /* 启动时等待调零完成。 */
+      if (sensor_service_zero_status(&zero) != ESP_OK || zero.pending_mask)
+      {
+        return;
+      }
+    }
+    else if (now < s_next_us || sample->acquired_us < s_next_us)
+    {
+      return;
+    }
+    err = drv_valve_select_route(0, routes[step]);
+    if (err != ESP_OK)
+    {
+      fail(err, "cycle route unavailable");
+      return;
+    }
+    s_status.state = BOOT_FILL_VALVE_WAIT;
+    s_next_us = esp_timer_get_time();
+    s_deadline_us = s_next_us + (int64_t)(s_run_limit_ms + PILLOW_BOOT_FILL_SETTLE_MS) * 1000;
+    ESP_LOGI("boot_fill", "G1 %s target=%ldPa", names[step], (long)targets[step]);
+    publish();
+    return;
+  }
+  drv_valve_status_t valve;               /* 核对当前物理阀命令。 */
+  uint16_t expected = BOARD_INFLATE_MASK; /* 充气阀位图。 */
+  if (routes[step] == DRV_VALVE_ROUTE_VENT)
+  {
+    expected = BOARD_VENT_MASK;
+  }
+  else if (routes[step] == DRV_VALVE_ROUTE_EXTRACT)
+  {
+    expected = BOARD_EXTRACT_MASK;
+  }
+  if (drv_valve_get_status(&valve) != ESP_OK || valve.faulted || valve.inhibited ||
+    !valve.initialized || valve.commanded_mask != expected)
+  {
+    fail(ESP_ERR_INVALID_STATE, "cycle valve mismatch");
+    return;
+  }
+  if (sample->acquired_us < s_next_us)
+  {
+    return;
+  }
+  int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 放气使用实时校零压力。 */
+  bool inflate = routes[step] == DRV_VALVE_ROUTE_INFLATE;      /* 充气按较大压力截止。 */
+  if (inflate)
+  {
+    pa = control_pressure(sample);
+  }
+  /* 按当前调试要求移除抽气升压及充气上限检查，仍按抽气目标压力截止。 */
+  if (inflate ? pa >= targets[step] : pa <= targets[step])
+  {
+    err = stop_outputs();
+    if (err != ESP_OK)
+    {
+      fail(err, "cycle OFF failed");
+      return;
+    }
+    s_next_us = esp_timer_get_time() + 10000000LL;
+    s_deadline_us = s_next_us + (int64_t)PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS * 1000;
+    s_status.state = BOOT_FILL_SETTLE;
+    ESP_LOGI("boot_fill", "G1 %s stop=%ldPa OFF 10s", names[step], (long)pa);
+    step = (step + 1U) % 4U;
+    publish();
+    return;
+  }
+  /* 放气开阀即检查截止值，仅启动泵需要等待阀稳定。 */
+  if (!active && routes[step] != DRV_VALVE_ROUTE_VENT &&
+    sample->acquired_us >= s_next_us + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000)
+  {
+    err = drv_pump_run(s_run_limit_ms);
+    if (err != ESP_OK)
+    {
+      fail(err, "cycle pump start");
+      return;
+    }
+    s_status.state = BOOT_FILL_ACTIVE;
+    ESP_LOGI("boot_fill",
+      "G1 %s pump start requested, valve_mask=0x%03x, gpio_cmd_mask=0x%" PRIx64 ", pressure=%ldPa",
+      names[step], (unsigned)valve.commanded_mask, valve.commanded_gpio_mask, (long)pa);
+    publish();
+  }
+}
+#endif
 
 /**
  * @brief 优先执行串口目标充放气，未接管时推进八路上电充气、停泵复测及故障关断重试。
@@ -372,6 +509,10 @@ void boot_fill_poll(void)
     fail(ESP_ERR_INVALID_STATE, "power permission revoked");
     return;
   }
+#ifdef PILLOW_G1_CYCLE_TEST
+  cycle_poll(&pump);
+  return;
+#endif
   if (s_status.state == BOOT_FILL_ACTIVE && pump.state != DRV_PUMP_STARTING &&
     pump.state != DRV_PUMP_RUNNING)
   {
@@ -382,7 +523,11 @@ void boot_fill_poll(void)
   {
     drv_valve_status_t valve; /* valve：阀。 */
     (void)drv_valve_get_status(&valve);
-    uint16_t expected = DRV_VALVE_GV01_MASK | (1U << s_status.channel); /* expected：预期值。 */
+#ifdef BOARD_USE_XS142
+    uint16_t expected = BOARD_INFLATE_MASK; /* 仅 K2 开启。 */
+#else
+    uint16_t expected = DRV_VALVE_GV01_MASK | (1U << s_status.channel); /* 原八路阀组。 */
+#endif
     if (valve.faulted || !valve.initialized || valve.inhibited || valve.commanded_mask != expected)
     {
       fail(ESP_ERR_INVALID_STATE, "valve route command mismatch");
@@ -405,7 +550,7 @@ void boot_fill_poll(void)
       return;
     }
     bool ready = err == ESP_OK; /* ready：就绪标志。 */
-    for (unsigned i = 0; ready && i < PILLOW_PRESSURE_COUNT; ++i)
+    for (unsigned i = 0; ready && i < BOARD_ZONE_COUNT; ++i)
     {
       ready = fresh(&frame, i, now);
     }
@@ -414,7 +559,7 @@ void boot_fill_poll(void)
       return;
     }
     /* Match C3: snapshot all skip decisions before opening ANY valve. */
-    for (unsigned i = 0; i < PILLOW_PRESSURE_COUNT; ++i)
+    for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
     {
       int32_t pressure = control_pressure(&frame.channel[i]); /* pressure：压力。 */
       s_status.initial_pa[i] = pressure;
@@ -441,8 +586,8 @@ void boot_fill_poll(void)
     {
       return;
     }
-    unsigned first = 0;                   /* first：首个。 */
-    unsigned end = PILLOW_PRESSURE_COUNT; /* end：结束。 */
+    unsigned first = 0;              /* first：首个。 */
+    unsigned end = BOARD_ZONE_COUNT; /* end：结束。 */
     if (s_status.state == BOOT_FILL_SETTLE)
     {
       first = s_status.channel;
@@ -459,7 +604,7 @@ void boot_fill_poll(void)
     if (s_status.state == BOOT_FILL_FINAL_SAMPLE)
     {
       s_status.state = BOOT_FILL_DONE;
-      ESP_LOGI("boot_fill", "G1..G8 complete: filled=0x%02x skipped=0x%02x; pump/valves OFF",
+      ESP_LOGI("boot_fill", "enabled zones complete: filled=0x%02x skipped=0x%02x; pump/valves OFF",
         s_status.filled_mask, s_status.skipped_mask);
     }
     else
@@ -472,7 +617,7 @@ void boot_fill_poll(void)
   }
   if (s_status.state == BOOT_FILL_SELECT)
   {
-    while (s_status.channel < PILLOW_PRESSURE_COUNT)
+    while (s_status.channel < BOARD_ZONE_COUNT)
     {
       unsigned channel = s_status.channel; /* channel：通道。 */
       if (s_status.skipped_mask & (1U << channel))
@@ -518,7 +663,7 @@ void boot_fill_poll(void)
     return;
   }
   unsigned channel = s_status.channel; /* channel：通道。 */
-  if (channel >= PILLOW_PRESSURE_COUNT || !fresh(&frame, channel, now))
+  if (channel >= BOARD_ZONE_COUNT || !fresh(&frame, channel, now))
   {
     fail(ESP_ERR_INVALID_STATE, "current pressure invalid/stale");
     return;
@@ -553,7 +698,7 @@ void boot_fill_poll(void)
       return;
     }
     s_status.state = BOOT_FILL_ACTIVE;
-    ESP_LOGI("boot_fill", "G%u inflate from %ldPa to %dPa; GV01=HI GV02=LOW VENT=LOW", channel + 1,
+    ESP_LOGI("boot_fill", "G%u inflate from %ldPa to %dPa; inflate route selected", channel + 1,
       (long)pressure, PILLOW_BOOT_FILL_STOP_PA);
     publish();
     return;

@@ -75,7 +75,7 @@ bool pillow_protocol_decode(
 uint16_t pillow_protocol_crc16(const uint8_t *data, size_t length);
 
 /**
- * @brief 生成BLE/MQTT共用HEX帧，包含大端长度及CRC。
+ * @brief 生成 旧版 V1 HEX 帧，包含大端长度及 CRC。
  * @param[in] cmd 协议命令宏。
  * @param[in] data DATA载荷，长度为零时可为空。
  * @param[in] length DATA字节数。
@@ -86,3 +86,65 @@ uint16_t pillow_protocol_crc16(const uint8_t *data, size_t length);
  */
 size_t pillow_protocol_encode(
   uint8_t cmd, const uint8_t *data, size_t length, uint8_t *frame, size_t capacity);
+
+#define PILLOW_BLE_V2_VERSION 0x02  /* BLE HEX 帧版本。 */
+#define PILLOW_BLE_V2_OVERHEAD 10   /* 每片帧头和 CRC 总长度。 */
+#define PILLOW_BLE_V2_FRAME_MAX 509 /* 单片最大帧长。 */
+#define PILLOW_BLE_V2_DATA_MAX (PILLOW_BLE_V2_FRAME_MAX - PILLOW_BLE_V2_OVERHEAD) /* 数据上限。 */
+#define PILLOW_BLE_V2_MORE 0x80       /* 后续分片标志。 */
+#define PILLOW_BLE_V2_INDEX_MASK 0x7F /* CTRL 中的分片序号。 */
+
+typedef struct
+{
+  uint8_t seq;         /* 请求或主动上报序号。 */
+  uint8_t ctrl;        /* 分片控制字段。 */
+  uint8_t cmd;         /* 命令字。 */
+  const uint8_t *data; /* 指向物理帧中的数据。 */
+  size_t length;       /* 本片数据长度。 */
+} pillow_ble_v2_frame_t;
+
+/**
+ * @brief 编码一条 BLE HEX V2 物理帧。
+ * @param[in] part 序号、命令和数据片段。
+ * @param[out] frame 输出缓冲区。
+ * @param[in] capacity 输出容量。
+ * @return 编码后的帧长，参数无效时为零。
+ */
+size_t pillow_protocol_ble_v2_encode(
+  const pillow_ble_v2_frame_t *part, uint8_t *frame, size_t capacity);
+
+/**
+ * @brief 校验 BLE HEX V2 物理帧并返回数据视图。
+ * @param[in] frame 输入缓冲区。
+ * @param[in] length 实际帧长。
+ * @param[out] part 指向输入缓冲区的数据视图。
+ * @return 校验通过时返回 true。
+ */
+bool pillow_protocol_ble_v2_decode(
+  const uint8_t *frame, size_t length, pillow_ble_v2_frame_t *part);
+
+/**
+ * @brief 校验 MQTT 0x10 的摘要文本和 URL 字段。
+ * @param[in] data 命令数据。
+ * @param[in] length 数据字节数。
+ * @return 字段编码有效时返回 true。
+ */
+bool pillow_protocol_mqtt_ota_valid(const uint8_t *data, size_t length);
+
+#define PILLOW_OTA_URL_MAX (PILLOW_BLE_V2_DATA_MAX - 67) /* 去掉摘要及两个长度字段。 */
+
+typedef struct
+{
+  char url[PILLOW_OTA_URL_MAX + 1]; /* 原始 HTTP 地址。 */
+  char sha[65];                     /* 目标摘要小写文本。 */
+  uint8_t digest[32];               /* 目标摘要二进制值。 */
+} pillow_ota_command_t;
+
+/**
+ * @brief 解码 MQTT OTA 命令。
+ * @param[in] data 业务数据。
+ * @param[in] length 数据长度。
+ * @param[out] out 完整下载参数。
+ * @return 成功时为真。
+ */
+bool pillow_protocol_mqtt_ota_decode(const uint8_t *data, size_t length, pillow_ota_command_t *out);

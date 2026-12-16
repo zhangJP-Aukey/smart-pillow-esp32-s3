@@ -36,6 +36,7 @@
 #define PILLOW_WIRE_CMD_QUERY_DEVICE 0x0B      /* CMD_QUERY_DEVICE：协议固定值。 */
 #define PILLOW_WIRE_CMD_QUERY_NETWORK 0x0C     /* CMD_QUERY_NETWORK：协议固定值。 */
 #define PILLOW_WIRE_CMD_RESERVED 0x0D          /* CMD_RESERVED：协议固定值。 */
+#define PILLOW_WIRE_CMD_OTA_START 0x10         /* MQTT 云端升级。 */
 #define PILLOW_WIRE_CMD_QUERY_FAULTS 0x0E      /* CMD_QUERY_FAULTS：协议固定值。 */
 #define PILLOW_WIRE_CMD_ACK 0x80               /* CMD_ACK：协议固定值。 */
 #define PILLOW_WIRE_CMD_PRESSURE 0x81          /* CMD_PRESSURE：协议固定值。 */

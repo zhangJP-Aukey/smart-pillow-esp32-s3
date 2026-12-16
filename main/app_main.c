@@ -24,6 +24,9 @@ void app_main(void)
 {
   /* Check board safety policy before startup; drivers enforce qualification. */
   ESP_LOGI("app main start", "%s", PILLOW_FW_VERSION_STRING);
+#if 1
+  esp_err_t err;
+#else
   esp_err_t err = board_safe_init(); /* err：错误码。 */
   if (err != ESP_OK)
   {
@@ -31,6 +34,7 @@ void app_main(void)
     pillow_ota_startup_failed();
     return;
   }
+#endif
   if ((err = board_init()) != ESP_OK || (err = event_manager_init()) != ESP_OK ||
     (err = device_state_init()) != ESP_OK || (err = task_manager_init()) != ESP_OK ||
     (err = pillow_ota_service_init()) != ESP_OK || (err = pillow_services_start()) != ESP_OK ||

@@ -8,6 +8,18 @@
 #include <string.h>
 
 /**
+ * @brief 检查 BLE HEX V2 帧的保留序号和分片控制字段。
+ * @param[in] seq 请求或主动上报序号。
+ * @param[in] ctrl 分片控制字段。
+ * @param[in] length 本片数据长度。
+ * @return 序号和分片字段合法时返回 true。
+ */
+static bool ble_v2_fields_valid(uint8_t seq, uint8_t ctrl, size_t length)
+{
+  return seq != 0 && seq != UINT8_MAX && (ctrl == 0 || length != 0) && ctrl != UINT8_MAX;
+}
+
+/**
  * @brief 将连续两个字节按大端顺序组合为 16 位无符号整数。
  * @param[in] p 指针。
  * @return 返回 uint16_t 类型的计算或查询结果，具体取值见实现。
@@ -266,4 +278,114 @@ size_t pillow_protocol_encode(
   frame[total - PILLOW_WIRE_FRAME_CRC_BYTES] = (uint8_t)(crc >> 8);
   frame[total - 1] = (uint8_t)crc;
   return total;
+}
+
+/**
+ * @brief 编码 BLE HEX V2 物理帧并计算 CRC。
+ * @param[in] part 本片字段及数据。
+ * @param[out] frame 帧缓冲区。
+ * @param[in] capacity 输出容量。
+ * @return 帧长，参数无效时为零。
+ */
+size_t pillow_protocol_ble_v2_encode(
+  const pillow_ble_v2_frame_t *part, uint8_t *frame, size_t capacity)
+{
+  if (!part || !frame || part->length > PILLOW_BLE_V2_DATA_MAX ||
+    capacity < PILLOW_BLE_V2_OVERHEAD + part->length || (part->length && !part->data) ||
+    !ble_v2_fields_valid(part->seq, part->ctrl, part->length))
+  {
+    return 0;
+  }
+  size_t total = PILLOW_BLE_V2_OVERHEAD + part->length; /* 本片帧长。 */
+  frame[0] = PILLOW_WIRE_FRAME_MAGIC;
+  frame[1] = PILLOW_WIRE_FRAME_MAGIC;
+  frame[2] = (uint8_t)(total >> 8);
+  frame[3] = (uint8_t)total;
+  frame[4] = PILLOW_BLE_V2_VERSION;
+  frame[5] = part->seq;
+  frame[6] = part->ctrl;
+  frame[7] = part->cmd;
+  if (part->length)
+  {
+    memcpy(frame + 8, part->data, part->length);
+  }
+  uint16_t crc = pillow_protocol_crc16(frame, total - 2); /* 本片 CRC。 */
+  frame[total - 2] = (uint8_t)(crc >> 8);
+  frame[total - 1] = (uint8_t)crc;
+  return total;
+}
+
+/**
+ * @brief 校验并解析 BLE HEX V2 物理帧。
+ * @param[in] frame 输入帧缓冲区。
+ * @param[in] length 实际帧长。
+ * @param[out] part 校验通过后的数据视图。
+ * @return 校验成功时返回 true。
+ */
+bool pillow_protocol_ble_v2_decode(const uint8_t *frame, size_t length, pillow_ble_v2_frame_t *part)
+{
+  if (!frame || !part || length < PILLOW_BLE_V2_OVERHEAD || length > PILLOW_BLE_V2_FRAME_MAX ||
+    frame[0] != PILLOW_WIRE_FRAME_MAGIC || frame[1] != PILLOW_WIRE_FRAME_MAGIC ||
+    read_be16(frame + 2) != length || frame[4] != PILLOW_BLE_V2_VERSION ||
+    !ble_v2_fields_valid(frame[5], frame[6], length - PILLOW_BLE_V2_OVERHEAD) ||
+    pillow_protocol_crc16(frame, length - 2) != read_be16(frame + length - 2))
+  {
+    return false;
+  }
+  *part = (pillow_ble_v2_frame_t){ .seq = frame[5],
+    .ctrl = frame[6],
+    .cmd = frame[7],
+    .data = frame + 8,
+    .length = length - PILLOW_BLE_V2_OVERHEAD };
+  return true;
+}
+
+/**
+ * @brief 校验 MQTT OTA 开始指令的两个变长字段。
+ * @param[in] data 摘要长度、摘要、URL 长度和 URL。
+ * @param[in] length 数据总长度。
+ * @return 两个字段均符合协议时返回 true。
+ */
+bool pillow_protocol_mqtt_ota_valid(const uint8_t *data, size_t length)
+{
+  if (!data || length <= 67 || length > PILLOW_BLE_V2_DATA_MAX || data[0] != 64 ||
+    read_be16(data + 65) != length - 67)
+  {
+    return false;
+  }
+  for (size_t i = 1; i <= 64; ++i)
+  {
+    uint8_t c = data[i]; /* 摘要中的十六进制字符。 */
+    if (!(('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')))
+    {
+      return false;
+    }
+  }
+  const char *url = (const char *)(data + 67); /* 不带终止符的 URL。 */
+  return !memchr(url, 0, length - 67) && valid_utf8(url, length - 67);
+}
+
+/**
+ * @brief 将已验证的十六进制摘要同时转换成文本和二进制。
+ * @param[in] data 业务数据。
+ * @param[in] length 数据长度。
+ * @param[out] out 下载参数。
+ * @return 解析成功时为真。
+ */
+bool pillow_protocol_mqtt_ota_decode(const uint8_t *data, size_t length, pillow_ota_command_t *out)
+{
+  if (!out || !pillow_protocol_mqtt_ota_valid(data, length))
+  {
+    return false;
+  }
+  memset(out, 0, sizeof(*out));
+  for (size_t i = 0; i < 64; i++)
+  {
+    uint8_t ch = data[1 + i];                                /* 已校验的 ASCII 字符。 */
+    uint8_t v = ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10; /* 半字节。 */
+    out->sha[i] = "0123456789abcdef"[v];
+    out->digest[i / 2] = (out->digest[i / 2] << 4) | v;
+  }
+  memcpy(out->url, data + 67, length - 67);
+  return true;
 }

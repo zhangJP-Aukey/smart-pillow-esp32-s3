@@ -183,7 +183,7 @@ static esp_err_t read_one(void *arg)
   {
     return err;
   }
-  if (id != 0x58)
+  if (id != GZP5859D_C_ADD)
   {
     sample->error = PRESSURE_ID_ERROR;
     return ESP_ERR_INVALID_RESPONSE;

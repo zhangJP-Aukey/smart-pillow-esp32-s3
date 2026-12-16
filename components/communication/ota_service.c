@@ -5,6 +5,8 @@
  * @date 2026-12-14
  */
 #include "ota_service.h"
+#include "ota_report.h"
+#include <strings.h>
 #include "boot_fill.h"
 #include "task_manager.h"
 #include "esp_app_desc.h"
@@ -43,13 +45,17 @@ bool pillow_ota_test_ble_ready(void)
 
 typedef struct
 {
-  char base_url[256]; /* 局域网HTTP服务器根地址副本。 */
+  bool cloud;               /* 从 MQTT 受理。 */
+  pillow_ota_command_t cmd; /* 云端命令。 */
+  char base_url[256];       /* 局域网HTTP服务器根地址副本。 */
 } ota_request_t;
 
 static QueueHandle_t s_queue;                                           /* OTA 工作任务请求队列。 */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;              /* 进度状态临界区锁。 */
 static pillow_ota_status_t s_status = { .phase = "idle", .total = -1 }; /* 对外发布的状态。 */
-static bool s_pending; /* 当前固件是否等待首次启动验收。 */
+static char active_sha[65];                                             /* 仅在状态锁内访问。 */
+static cloud_error_t failure; /* 下载任务独占的错误分类。 */
+static bool s_pending;        /* 当前固件是否等待首次启动验收。 */
 
 /**
  * @brief 发布工作任务当前阶段。
@@ -120,7 +126,8 @@ esp_err_t pillow_ota_request(const char *base_url)
   }
   strcpy(request.base_url, base_url);
   portENTER_CRITICAL(&s_lock);
-  bool busy = s_status.busy || s_pending; /* 禁止并发升级及待验证期间升级。 */
+  bool busy =
+    s_status.busy || s_pending || ota_report_pending(); /* 禁止并发升级及待验证期间升级。 */
   if (!busy)
   {
     s_status = (pillow_ota_status_t){ .busy = true, .phase = "queued", .total = -1 };
@@ -195,6 +202,99 @@ static bool network_ready(void)
     ip.ip.addr;
 }
 
+typedef struct
+{
+  bool binary;  /* 原始镜像类型。 */
+  bool invalid; /* 不接受内容压缩。 */
+} download_headers_t;
+
+/**
+ * @brief 检查云端下载的响应类型和编码。
+ * @param[in] event HTTP 响应事件。
+ * @return 回调处理结果。
+ */
+static esp_err_t header_event(esp_http_client_event_t *event)
+{
+  if (event->event_id == HTTP_EVENT_ON_HEADER)
+  {
+    download_headers_t *headers = event->user_data; /* 当前请求的响应标志。 */
+    if (!strcasecmp(event->header_key, "Content-Type"))
+    {
+      headers->binary = !strcasecmp(event->header_value, "application/octet-stream");
+    }
+    if (!strcasecmp(event->header_key, "Content-Encoding") &&
+      strcasecmp(event->header_value, "identity"))
+    {
+      headers->invalid = true;
+    }
+  }
+  return ESP_OK;
+}
+
+/**
+ * @brief 查询维护中的升级状态。
+ * @return 验收或下载期间为真。
+ */
+bool pillow_ota_is_busy(void)
+{
+  portENTER_CRITICAL(&s_lock);
+  bool busy = s_pending || s_status.busy; /* 同步快照。 */
+  portEXIT_CRITICAL(&s_lock);
+  return busy;
+}
+
+/**
+ * @brief 校验测试网白名单并独占云端升级。
+ * @param[in] cmd 已解码请求。
+ * @return 协议受理结果码。
+ */
+uint8_t pillow_ota_request_cloud(const pillow_ota_command_t *cmd)
+{
+  if (!PILLOW_CLOUD_OTA_ENABLED || PILLOW_OTA_BOOT_TEST || !s_queue || !ota_report_ready())
+  {
+    return PILLOW_WIRE_RESULT_NOT_READY;
+  }
+  const char *origin = CONFIG_PILLOW_OTA_HTTP_ORIGIN; /* 固件源必须精确匹配主机及端口。 */
+  size_t n = strlen(origin);                          /* 来源长度。 */
+  if (!cmd || n <= 7 || n >= sizeof(cmd->url) || strncmp(origin, "http://", 7) ||
+    strncmp(cmd->url, origin, n) || cmd->url[n] != '/' || !cmd->url[n + 1] ||
+    strpbrk(cmd->url, "@#\\ \t\r\n"))
+  {
+    return PILLOW_WIRE_RESULT_INVALID_PARAMETER;
+  }
+  portENTER_CRITICAL(&s_lock);
+  bool duplicate = s_status.busy && !strcmp(active_sha, cmd->sha); /* 当前任务重复投递。 */
+  bool busy = s_status.busy || s_pending || ota_report_pending();  /* 未确认前禁止覆盖。 */
+  if (!busy)
+  {
+    memcpy(active_sha, cmd->sha, sizeof(active_sha));
+    s_status = (pillow_ota_status_t){ .busy = true, .phase = "queued", .total = -1 };
+  }
+  portEXIT_CRITICAL(&s_lock);
+  if (busy)
+  {
+    if (duplicate)
+    {
+      return PILLOW_WIRE_RESULT_OK;
+    }
+    return PILLOW_WIRE_RESULT_BUSY;
+  }
+  ota_request_t request = { .cloud = true, .cmd = *cmd }; /* 按值传输，队列容量一条。 */
+  if (ota_report_begin(cmd->sha))
+  {
+    if (xQueueSend(s_queue, &request, 0) == pdTRUE)
+    {
+      return PILLOW_WIRE_RESULT_OK;
+    }
+    ota_report_phase(CLOUD_FAILED, CLOUD_INTERNAL);
+  }
+  portENTER_CRITICAL(&s_lock);
+  active_sha[0] = 0;
+  s_status.busy = false;
+  portEXIT_CRITICAL(&s_lock);
+  return PILLOW_WIRE_RESULT_STORAGE;
+}
+
 /**
  * @brief 打开HTTP文件并要求200响应及已知长度，不跟随重定向。
  * @param[in] url 文件地址。
@@ -202,10 +302,14 @@ static bool network_ready(void)
  * @param[out] length 文件长度。
  * @return 请求结果。
  */
-static esp_err_t open_file(const char *url, esp_http_client_handle_t *client, int *length)
+static esp_err_t open_file(
+  const char *url, esp_http_client_handle_t *client, int *length, bool cloud)
 {
+  download_headers_t headers = { 0 }; /* 响应头检查结果。 */
   esp_http_client_config_t config = { .url = url,
     .timeout_ms = 10000,
+    .event_handler = cloud ? header_event : NULL,
+    .user_data = &headers,
     .disable_auto_redirect = true,
     .transport_type = HTTP_TRANSPORT_OVER_TCP }; /* 本地HTTP配置。 */
   *client = esp_http_client_init(&config);
@@ -213,13 +317,29 @@ static esp_err_t open_file(const char *url, esp_http_client_handle_t *client, in
   {
     return ESP_ERR_NO_MEM;
   }
+  if (cloud)
+  {
+    esp_http_client_set_header(*client, "Accept-Encoding", "identity");
+    esp_http_client_set_header(*client, "Accept", "application/octet-stream");
+  }
   esp_err_t err = esp_http_client_open(*client, 0); /* 打开GET请求。 */
   if (err != ESP_OK)
   {
     return err;
   }
   int64_t size = esp_http_client_fetch_headers(*client); /* 服务端Content-Length。 */
-  if (esp_http_client_get_status_code(*client) != 200 || size <= 0 || size > INT32_MAX ||
+  if (cloud)
+  {
+    int status = esp_http_client_get_status_code(*client); /* 固件响应码。 */
+    ota_report_progress(status, 0, 0);
+    failure = CLOUD_TRANSFER;
+    if (status != HttpStatus_Ok || !headers.binary || headers.invalid)
+    {
+      return ESP_ERR_INVALID_RESPONSE;
+    }
+    failure = CLOUD_LENGTH;
+  }
+  if (esp_http_client_get_status_code(*client) != HttpStatus_Ok || size <= 0 || size > INT32_MAX ||
     esp_http_client_is_chunked_response(*client))
   {
     return ESP_ERR_INVALID_RESPONSE;
@@ -241,7 +361,7 @@ static esp_err_t fetch_checksum(const char *base_url, unsigned char *expected)
   esp_http_client_handle_t client = NULL; /* HTTP清单会话。 */
   int length = 0;                         /* 清单长度。 */
   snprintf(url, sizeof(url), "%s/SHA256SUMS_S3.txt", base_url);
-  esp_err_t err = open_file(url, &client, &length); /* 获取清单。 */
+  esp_err_t err = open_file(url, &client, &length, false); /* 获取清单。 */
   if (err == ESP_OK && length >= sizeof(text))
   {
     err = ESP_ERR_INVALID_SIZE;
@@ -252,6 +372,7 @@ static esp_err_t fetch_checksum(const char *base_url, unsigned char *expected)
     int count = esp_http_client_read(client, text + used, length - used); /* 本次读取数。 */
     if (count <= 0)
     {
+
       err = ESP_ERR_INVALID_SIZE;
       break;
     }
@@ -341,10 +462,18 @@ static esp_err_t download(const ota_request_t *request)
   }
   if (!network_ready())
   {
+    failure = CLOUD_WIFI;
     return ESP_ERR_INVALID_STATE;
   }
   phase("checksum", ESP_OK);
-  err = fetch_checksum(request->base_url, expected);
+  if (request->cloud)
+  {
+    memcpy(expected, request->cmd.digest, sizeof(expected));
+  }
+  else
+  {
+    err = fetch_checksum(request->base_url, expected);
+  }
   if (err != ESP_OK)
   {
     return err;
@@ -353,12 +482,26 @@ static esp_err_t download(const ota_request_t *request)
   const esp_partition_t *running = esp_ota_get_running_partition();        /* 当前运行槽。 */
   if (!target || !running || target->address == running->address)
   {
+    failure = CLOUD_SPACE;
     return ESP_ERR_NOT_FOUND;
   }
-  snprintf(url, sizeof(url), "%s/smart_pillow_S3.bin", request->base_url);
-  err = open_file(url, &client, &total);
+  if (request->cloud)
+  {
+    if (!ota_report_phase(CLOUD_DOWNLOADING, CLOUD_OK))
+    {
+      return ESP_FAIL;
+    }
+    failure = CLOUD_CONNECT;
+    err = open_file(request->cmd.url, &client, &total, true);
+  }
+  else
+  {
+    snprintf(url, sizeof(url), "%s/smart_pillow_S3.bin", request->base_url);
+    err = open_file(url, &client, &total, false);
+  }
   if (err == ESP_OK && total > target->size)
   {
+    failure = CLOUD_SPACE;
     err = ESP_ERR_INVALID_SIZE;
   }
   if (err == ESP_OK &&
@@ -368,6 +511,7 @@ static esp_err_t download(const ota_request_t *request)
   }
   if (err == ESP_OK)
   {
+    failure = CLOUD_WRITE;
     err = esp_ota_begin(target, total, &ota);
     active = err == ESP_OK;
   }
@@ -376,6 +520,7 @@ static esp_err_t download(const ota_request_t *request)
   phase("downloading", err);
   while (err == ESP_OK && received < total)
   {
+    failure = CLOUD_TRANSFER;
     if (esp_timer_get_time() >= deadline)
     {
       err = ESP_ERR_TIMEOUT;
@@ -386,6 +531,7 @@ static esp_err_t download(const ota_request_t *request)
       remaining < sizeof(buffer) ? remaining : sizeof(buffer)); /* 本次网络字节数。 */
     if (count <= 0)
     {
+      failure = count == 0 ? CLOUD_LENGTH : CLOUD_TRANSFER;
       err = ESP_ERR_INVALID_SIZE;
       break;
     }
@@ -395,12 +541,30 @@ static esp_err_t download(const ota_request_t *request)
       break;
     }
     err = esp_ota_write(ota, buffer, count);
+    if (err != ESP_OK)
+    {
+      failure = CLOUD_WRITE;
+      break;
+    }
     received += count;
+    if (request->cloud)
+    {
+      ota_report_progress(HttpStatus_Ok, total, received);
+    }
     portENTER_CRITICAL(&s_lock);
     s_status.downloaded = received;
     s_status.total = total;
     portEXIT_CRITICAL(&s_lock);
     vTaskDelay(1);
+  }
+  if (err == ESP_OK)
+  {
+    failure = CLOUD_LENGTH;
+    if (request->cloud && !ota_report_phase(CLOUD_VERIFYING, CLOUD_OK))
+    {
+      failure = CLOUD_INTERNAL;
+      err = ESP_FAIL;
+    }
   }
   if (err == ESP_OK && (received != total || !esp_http_client_is_complete_data_received(client)))
   {
@@ -415,6 +579,7 @@ static esp_err_t download(const ota_request_t *request)
   if (err == ESP_OK && memcmp(digest, expected, sizeof(digest)))
   {
     ESP_LOGE("ota", "SHA256 mismatch: abort OTA; keep boot partition; no reboot");
+    failure = CLOUD_HASH;
     err = ESP_ERR_INVALID_CRC;
   }
   (void)psa_hash_abort(&hash);
@@ -431,6 +596,7 @@ static esp_err_t download(const ota_request_t *request)
     return err;
   }
   phase("image_verifying", ESP_OK);
+  failure = CLOUD_IMAGE;
   err = esp_ota_end(ota); /* 校验镜像并释放句柄；失败后不能再abort该句柄。 */
   if (err != ESP_OK)
   {
@@ -438,6 +604,7 @@ static esp_err_t download(const ota_request_t *request)
   }
   esp_app_desc_t image;                                      /* 目标镜像版本及项目描述。 */
   const esp_app_desc_t *current = esp_app_get_description(); /* 当前固件描述。 */
+  failure = CLOUD_VERSION;
   err = esp_ota_get_partition_description(target, &image);
   if (err != ESP_OK ||
     memcmp(image.project_name, current->project_name, sizeof(image.project_name)))
@@ -449,6 +616,15 @@ static esp_err_t download(const ota_request_t *request)
     ESP_LOGI("ota", "Same version verified; keep current boot slot and do not reboot");
     return ESP_ERR_INVALID_VERSION;
   }
+  failure = CLOUD_INTERNAL;
+  if (request->cloud &&
+    (!memchr(image.version, 0, sizeof(image.version)) || !image.version[0] ||
+      !ota_report_phase(CLOUD_INSTALLING, CLOUD_OK) ||
+      !ota_report_candidate(target->address, image.version, image.app_elf_sha256)))
+  {
+    return ESP_FAIL;
+  }
+  failure = CLOUD_BOOT;
   phase("committing", ESP_OK);
   return esp_ota_set_boot_partition(target);
 }
@@ -500,15 +676,23 @@ static void worker(void *arg)
   (void)arg;
   bool verified_boot = s_pending; /* 新镜像验收启动不重复上电测试。 */
   (void)verified_boot;
+  bool cloud_boot = s_pending && ota_report_pending(); /* 是否有待验收云端任务。 */
+  bool matched = ota_report_restore(s_pending);        /* 校验镜像并恢复断电记录。 */
   if (s_pending)
   {
     phase("boot_verifying", ESP_OK);
-    esp_err_t err = verify_boot(); /* 仅验证软件运行状态，不代表硬件验证通过。 */
+    esp_err_t err = matched ?
+      verify_boot() :
+      ESP_ERR_INVALID_VERSION; /* 仅验证软件运行状态，不代表硬件验证通过。 */
     if (err != ESP_OK)
     {
       phase("rollback", err);
       (void)esp_ota_mark_app_invalid_rollback_and_reboot();
       esp_restart();
+    }
+    if (cloud_boot && ota_report_pending())
+    {
+      ota_report_phase(CLOUD_SUCCESS, CLOUD_OK);
     }
     boot_fill_release_maintenance();
     portENTER_CRITICAL(&s_lock);
@@ -548,15 +732,38 @@ static void worker(void *arg)
     {
       continue;
     }
+    failure = CLOUD_INTERNAL;
     esp_err_t err = download(&request); /* 网络操作期间不持有状态临界区锁。 */
     if (err == ESP_OK)
     {
       phase("rebooting", ESP_OK);
-      vTaskDelay(pdMS_TO_TICKS(200));
+      if (request.cloud)
+      {
+        ota_report_phase(CLOUD_REBOOTING, CLOUD_OK);
+        ota_report_wait();
+      }
+      else
+      {
+        vTaskDelay(pdMS_TO_TICKS(200));
+      }
       esp_restart();
     }
     phase("failed", err);
+    if (request.cloud)
+    {
+      if (!network_ready() &&
+        (failure == CLOUD_TRANSFER || failure == CLOUD_CONNECT || failure == CLOUD_LENGTH))
+      {
+        failure = CLOUD_WIFI;
+      }
+      ota_report_phase(CLOUD_FAILED, failure);
+    }
+    if (!PILLOW_OTA_BOOT_TEST && boot_fill_maintenance_status() == ESP_OK)
+    {
+      boot_fill_release_maintenance();
+    }
     portENTER_CRITICAL(&s_lock);
+    active_sha[0] = 0;
     s_status.busy = false;
     portEXIT_CRITICAL(&s_lock);
   }
@@ -573,6 +780,16 @@ esp_err_t pillow_ota_service_init(void)
     return ESP_ERR_INVALID_STATE;
   }
   s_pending = pending();
+#if PILLOW_CLOUD_OTA_ENABLED
+  if (ota_report_init() != ESP_OK)
+  {
+    ESP_LOGE("ota", "Cloud OTA unavailable: storage or task initialization failed");
+    if (s_pending)
+    {
+      return ESP_ERR_INVALID_STATE;
+    }
+  }
+#endif
   bool maintenance = s_pending; /* 普通模式仅在新固件待验证时请求维护。 */
 #if PILLOW_OTA_BOOT_TEST
   maintenance = true;
@@ -586,7 +803,8 @@ esp_err_t pillow_ota_service_init(void)
   {
     return ESP_ERR_NO_MEM;
   }
-  esp_err_t err = task_manager_create(PILLOW_TASK_OTA, worker, NULL); /* 通过任务管理器注册 Core0 OTA 工作任务。 */
+  esp_err_t err = task_manager_create(
+    PILLOW_TASK_OTA, worker, NULL); /* 通过任务管理器注册 Core0 OTA 工作任务。 */
   if (err != ESP_OK)
   {
     vQueueDelete(s_queue);

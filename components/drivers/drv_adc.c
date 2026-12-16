@@ -103,8 +103,7 @@ static void convert(drv_adc_channel_t channel, drv_adc_sample_t *out)
       out->faults |= DRV_ADC_FAULT_CONVERSION;
       return;
     }
-    if (resistance > BOARD_ADC_NTC_RESISTANCE_OHM[0] ||
-      resistance < BOARD_ADC_NTC_RESISTANCE_OHM[BOARD_ADC_NTC_TABLE_COUNT - 1])
+    if (resistance > BOARD_ADC_NTC_RESISTANCE_OHM[0] || resistance < BOARD_ADC_NTC_RESISTANCE_OHM[BOARD_ADC_NTC_TABLE_COUNT - 1])
     {
       out->faults |= DRV_ADC_FAULT_RANGE;
       return;
@@ -117,13 +116,11 @@ static void convert(drv_adc_channel_t channel, drv_adc_sample_t *out)
       float lower = BOARD_ADC_NTC_RESISTANCE_OHM[i + 1]; /* 高温端阻值Ω。 */
       if (resistance >= lower)
       {
-        out->temperature_c =
-          BOARD_ADC_NTC_MIN_C + (float)i + (upper - resistance) / (upper - lower);
+        out->temperature_c = BOARD_ADC_NTC_MIN_C + (float)i + (upper - resistance) / (upper - lower);
         break;
       }
     }
-    if (!isfinite(out->temperature_c) || out->temperature_c < BOARD_ADC_NTC_MIN_C ||
-      out->temperature_c > BOARD_ADC_NTC_MAX_C)
+    if (!isfinite(out->temperature_c) || out->temperature_c < BOARD_ADC_NTC_MIN_C || out->temperature_c > BOARD_ADC_NTC_MAX_C)
     {
       out->faults |= DRV_ADC_FAULT_RANGE;
       return;
@@ -416,7 +413,7 @@ esp_err_t drv_adc_read(drv_adc_channel_t channel, uint16_t samples, drv_adc_samp
  * @return 首个失败码或ESP_OK。
  * @note 仅Core1采集任务调用，单路即时读取不改变此快照。
  */
-esp_err_t drv_adc_read_all(drv_adc_snapshot_t *out)
+  esp_err_t drv_adc_read_all(drv_adc_snapshot_t *out)
 {
   if (!out)
   {

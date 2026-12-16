@@ -8,6 +8,9 @@
 #include "ble_security.h"
 #include "mqtt_service.h"
 #include "fault_report.h"
+#include "pressure_status.h"
+#include "sensor_service.h"
+#include <stdatomic.h>
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_npl.h"
 
@@ -37,46 +40,43 @@ static const ble_uuid128_t s_security_uuid = BLE_UUID128_INIT(0x01, 0xc3, 0x41, 
 #endif
 static uint16_t s_notify_value_handle; /* s_notify_value_handle：通知 数值 句柄。 */
 static uint16_t s_notify_conn_handle =
-  BLE_HS_CONN_HANDLE_NONE;                             /* s_notify_conn_handle：通知 连接 句柄。 */
-static char s_device_id[13];                           /* s_device_id：设备 标识。 */
-static pillow_ble_command_handler_t s_command_handler; /* s_command_handler：命令 处理器。 */
-static struct ble_npl_callout s_fault_timer;           /* NimBLE主机队列上的故障发送定时器。 */
-static fault_report_stream_t s_fault_stream;           /* BLE独立变化游标，成功发送后提交。 */
+  BLE_HS_CONN_HANDLE_NONE;                   /* s_notify_conn_handle：通知 连接 句柄。 */
+static char s_device_id[13];                 /* s_device_id：设备 标识。 */
+static struct ble_npl_callout s_fault_timer; /* NimBLE主机队列上的故障发送定时器。 */
+static fault_report_stream_t s_fault_stream; /* BLE独立变化游标，成功发送后提交。 */
 
-/* 8 frame bytes + 5 string lengths + 2 port bytes + maximum strings. */
 enum
 {
-  HEX_MIN_BYTES = PILLOW_WIRE_FRAME_OVERHEAD,
-  HEX_MAX_BYTES = PILLOW_WIRE_FRAME_MAX_BYTES + 64
+  BLE_REPORT_DEFAULT_MS = 10000,                           /* 默认上报周期。 */
+  BLE_POLL_MS = 200,                                       /* 故障和配网结果检查周期。 */
+  BLE_REASSEMBLY_TIMEOUT_US = 3000000,                     /* 首片起算的重组期限。 */
 };
 
-/* One connection; all protocol APIs run on the NimBLE host task. */
+static uint8_t s_physical_frame[PILLOW_BLE_V2_FRAME_MAX]; /* GATT 物理帧。 */
+
 static struct
 {
-  uint8_t bytes[HEX_MAX_BYTES]; /* bytes：字节。 */
-  size_t length;                /* length：长度。 */
-  int64_t started_at;           /* started_at：已启动 时刻。 */
-  int64_t last_part_at;         /* last_part_at：上次 part 时刻。 */
-} s_rx;                         /* s_rx：接收。 */
+  uint8_t data[PILLOW_BLE_V2_DATA_MAX]; /* 重组后的业务数据。 */
+  size_t length;                        /* 已接收的数据长度。 */
+  int64_t started_at;                   /* 首片接收时间。 */
+  uint8_t seq;                          /* 请求序号。 */
+  uint8_t cmd;                          /* 请求命令字。 */
+  uint8_t next;                         /* 下一分片索引，零表示无待重组请求。 */
+} s_rx;                                 /* 主机任务持有的接收缓存。 */
+
+static uint8_t s_report_seq = 0x80;                  /* 主动上报序号。 */
+static uint16_t s_report_ms = BLE_REPORT_DEFAULT_MS; /* 当前连接的上报周期。 */
+static int64_t s_next_report_us;                     /* 下次周期上报时间。 */
+static uint32_t s_config_token;                      /* 跨连接递增的配网编号。 */
+static uint8_t s_config_seq;                         /* 当前连接等待的配网序号。 */
+static atomic_uint s_config_result;                  /* 由网络任务发布的配网编号和结果。 */
 
 /**
- * @brief 将连续两个字节按大端顺序组合为 16 位无符号整数。
- * @param[in] p 指针。
- * @return 返回 uint16_t 类型的计算或查询结果，具体取值见实现。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static uint16_t read_be16(const uint8_t *p)
-{
-  return ((uint16_t)p[0] << 8) | p[1];
-}
-
-/**
- * @brief 将 BLE 接收缓冲区的有效长度清零，丢弃尚未组装完成的帧。
- * @return 无返回值。
- * @note 内部辅助函数，由本模块控制调用时序。
+ * @brief 丢弃当前分片组。
  */
 static void reset_rx(void)
 {
+  s_rx.next = 0;
   s_rx.length = 0;
 }
 
@@ -89,6 +89,10 @@ void pillow_ble_gatt_reset_link(void)
 {
   pillow_mqtt_set_ble_priority(false);
   reset_rx();
+  s_report_seq = 0x80;
+  s_report_ms = BLE_REPORT_DEFAULT_MS;
+  s_next_report_us = 0;
+  s_config_seq = 0;
   s_notify_conn_handle = BLE_HS_CONN_HANDLE_NONE;
   s_fault_stream = (fault_report_stream_t){ 0 };
 }
@@ -112,11 +116,13 @@ void pillow_ble_gatt_on_subscribe(uint16_t conn_handle, uint16_t attr_handle, bo
     if (s_notify_conn_handle != conn_handle)
     {
       s_fault_stream = (fault_report_stream_t){ 0 };
+      s_next_report_us = esp_timer_get_time() + (int64_t)s_report_ms * 1000;
     }
     s_notify_conn_handle = conn_handle;
   }
   else if (s_notify_conn_handle == conn_handle)
   {
+    reset_rx();
     s_notify_conn_handle = BLE_HS_CONN_HANDLE_NONE;
   }
   pillow_mqtt_set_ble_priority(notify && pillow_ble_security_can_transfer(conn_handle) &&
@@ -124,97 +130,59 @@ void pillow_ble_gatt_on_subscribe(uint16_t conn_handle, uint16_t attr_handle, bo
 }
 
 /**
- * @brief 保存业务命令处理回调，供 GATT 模块持有调用方注册的处理入口。
- * @param[in] handler 处理器。
- * @return 无返回值。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
+ * @brief 按协商 MTU 发送带独立 CRC 的 V2 通知。
+ * @param[in] conn 当前连接。
+ * @param[in] seq 请求或主动上报序号。
+ * @param[in] cmd 上行命令字。
+ * @param[in] data 业务数据。
+ * @param[in] length 业务数据长度。
+ * @return NimBLE 发送结果。
  */
-void pillow_ble_gatt_set_command_handler(pillow_ble_command_handler_t handler)
+static int send_frame(uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t *data, size_t length)
 {
-  s_command_handler = handler;
-}
-
-/* All defined uplink frames fit in a single buffer; status (25 bytes) is
- * split into two notifications when the negotiated ATT MTU is only 23. */
-/**
- * @brief 校验响应长度和链路状态，构造带 CRC 的协议帧，按协商 MTU 分片发送 BLE 通知。
- * @param[in] conn_handle 连接 句柄。
- * @param[in] cmd 命令。
- * @param[in] data 数据。
- * @param[in] length 长度。
- * @return 返回 int 类型的计算或查询结果，具体取值见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data, size_t length)
-{
-  size_t expected; /* expected：预期值。 */
-  switch (cmd)
+  uint16_t mtu = ble_att_mtu(conn); /* 实际协商 MTU。 */
+  if (s_notify_conn_handle != conn || mtu < BLE_ATT_MTU_DFLT)
   {
-  case PILLOW_WIRE_CMD_ACK:
-    expected = PILLOW_WIRE_ACK_BYTES;
-    break;
-  case PILLOW_WIRE_CMD_PRESSURE:
-  case PILLOW_WIRE_CMD_REALTIME_PRESSURE:
-    expected = PILLOW_WIRE_PRESSURE_STATUS_PREFIX_BYTES +
-      PILLOW_WIRE_PRESSURE_VALUE_BYTES * PILLOW_PRESSURE_CHANNEL_COUNT;
-    break;
-  case PILLOW_WIRE_CMD_ADJUSTMENT_STATUS:
-    expected = PILLOW_WIRE_ADJUSTMENT_STATUS_BYTES;
-    break;
-  case PILLOW_WIRE_CMD_RESULT:
-    if (!data || length < PILLOW_WIRE_FAULT_QUERY_PREFIX_BYTES ||
-      length > FAULT_REPORT_QUERY_BYTES || data[0] != PILLOW_WIRE_CMD_QUERY_FAULTS ||
-      data[1] != PILLOW_WIRE_STAGE_COMPLETE || data[2] != (PILLOW_WIRE_RESULT_OK >> 8) ||
-      data[3] != (PILLOW_WIRE_RESULT_OK & 0xff) ||
-      length != PILLOW_WIRE_FAULT_QUERY_PREFIX_BYTES + PILLOW_WIRE_FAULT_ENTRY_BYTES * data[4])
-    {
-      return BLE_HS_EINVAL;
-    }
-    expected = length;
-    break;
-  case PILLOW_WIRE_CMD_FAULT_EVENT:
-    expected = PILLOW_WIRE_FAULT_EVENT_BYTES;
-    break;
-  default:
-    return BLE_HS_EINVAL;
+    return BLE_HS_ENOTCONN;
   }
-  if (length != expected || data == NULL)
-  {
-    return BLE_HS_EINVAL;
-  }
-  if (!pillow_ble_security_can_transfer(conn_handle))
+  if (!pillow_ble_security_can_transfer(conn))
   {
     return BLE_HS_EAUTHEN;
   }
-  if (s_notify_conn_handle != conn_handle)
-  {
-    return BLE_HS_ENOTCONN;
-  }
-  uint16_t mtu = ble_att_mtu(conn_handle); /* mtu：mtu。 */
-  if (mtu < BLE_ATT_MTU_DFLT)
-  {
-    return BLE_HS_ENOTCONN;
-  }
-  uint8_t
-    frame[PILLOW_WIRE_FRAME_OVERHEAD + FAULT_REPORT_QUERY_BYTES]; /* 共用编码器输出的完整帧。 */
-  if (!pillow_protocol_encode(cmd, data, length, frame, sizeof(frame)))
+  if (!data || !length || length > PILLOW_BLE_V2_DATA_MAX)
   {
     return BLE_HS_EINVAL;
   }
-  size_t chunk_max = mtu - 3; /* chunk_max：分块 最大。 */
-  for (size_t offset = 0; offset < PILLOW_WIRE_FRAME_OVERHEAD + length;)
+  size_t budget = mtu - 3 - PILLOW_BLE_V2_OVERHEAD; /* 本片数据预算。 */
+  if (budget > PILLOW_BLE_V2_DATA_MAX)
   {
-    size_t count = PILLOW_WIRE_FRAME_OVERHEAD + length - offset; /* count：数量。 */
-    if (count > chunk_max)
+    budget = PILLOW_BLE_V2_DATA_MAX;
+  }
+  uint8_t frame[PILLOW_BLE_V2_FRAME_MAX]; /* 单条物理帧。 */
+  uint8_t index = 0;                      /* 分片索引。 */
+  for (size_t offset = 0; offset < length; ++index)
+  {
+    size_t count = length - offset; /* 尚未发送的数据长度。 */
+    uint8_t ctrl = index;           /* 单包及尾片不置继续标志。 */
+    if (count > budget)
     {
-      count = chunk_max;
+      count = budget;
+      ctrl |= PILLOW_BLE_V2_MORE;
     }
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(frame + offset, (uint16_t)count); /* om：om。 */
+    pillow_ble_v2_frame_t part = {
+      .seq = seq, .ctrl = ctrl, .cmd = cmd, .data = data + offset, .length = count
+    }; /* 本片描述。 */
+    size_t bytes = pillow_protocol_ble_v2_encode(&part, frame, sizeof(frame)); /* 帧长。 */
+    if (!bytes)
+    {
+      return BLE_HS_EINVAL;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(frame, (uint16_t)bytes); /* 通知缓存。 */
     if (!om)
     {
       return BLE_HS_ENOMEM;
     }
-    int rc = ble_gatts_notify_custom(conn_handle, s_notify_value_handle, om); /* rc：返回码。 */
+    int rc = ble_gatts_notify_custom(conn, s_notify_value_handle, om); /* 通知结果。 */
     if (rc)
     {
       return rc;
@@ -222,6 +190,89 @@ int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data,
     offset += count;
   }
   return 0;
+}
+
+/**
+ * @brief 分配循环的主动上报序号。
+ * @return 0x80 至 0xFE 的序号。
+ */
+static uint8_t next_report_seq(void)
+{
+  uint8_t seq = s_report_seq++; /* 本次上报序号。 */
+  if (s_report_seq == UINT8_MAX)
+  {
+    s_report_seq = 0x80;
+  }
+  return seq;
+}
+
+/**
+ * @brief 发送短格式执行结果及可选查询数据。
+ * @param[in] conn 当前连接。
+ * @param[in] seq 原请求序号。
+ * @param[in] cmd 原命令字。
+ * @param[in] stage 执行阶段。
+ * @param[in] code 执行结果。
+ * @param[in] extra 附加数据。
+ * @param[in] length 附加数据长度。
+ * @return NimBLE 发送结果。
+ */
+static int send_result(uint16_t conn, uint8_t seq, uint8_t cmd, uint8_t stage, uint8_t code,
+  const uint8_t *extra, size_t length)
+{
+  uint8_t data[PILLOW_WIRE_RESULT_PREFIX_BYTES + 2] = { cmd, stage, code, 0 }; /* 执行结果。 */
+  if (length > sizeof(data) - PILLOW_WIRE_RESULT_PREFIX_BYTES)
+  {
+    return BLE_HS_EINVAL;
+  }
+  if (length)
+  {
+    memcpy(data + PILLOW_WIRE_RESULT_PREFIX_BYTES, extra, length);
+  }
+  return send_frame(
+    conn, seq, PILLOW_WIRE_CMD_RESULT, data, PILLOW_WIRE_RESULT_PREFIX_BYTES + length);
+}
+
+/**
+ * @brief 从网络任务发布配网终态，由 NimBLE 主机发送。
+ * @param[in] token 原配网任务编号。
+ * @param[in] code 协议结果码。
+ */
+static void config_completed(uint32_t token, uint8_t code)
+{
+  atomic_store(&s_config_result, (token << 8) | code);
+}
+
+/**
+ * @brief 发送当前会话的配网终态和周期状态。
+ * @param[in] conn 当前连接。
+ * @param[in] now 当前微秒时间。
+ */
+static void report_status(uint16_t conn, int64_t now)
+{
+  unsigned completed = atomic_load(&s_config_result); /* 网络任务最新配网结果。 */
+  if (s_config_seq && (completed >> 8) == s_config_token)
+  {
+    uint8_t code = (uint8_t)completed;          /* 配网结果码。 */
+    uint8_t stage = PILLOW_WIRE_STAGE_COMPLETE; /* 配网终态。 */
+    if (code != PILLOW_WIRE_RESULT_OK)
+    {
+      stage = PILLOW_WIRE_STAGE_FAILED;
+    }
+    if (send_result(conn, s_config_seq, PILLOW_WIRE_CMD_SET_NETWORK, stage, code, NULL, 0) == 0)
+    {
+      s_config_seq = 0;
+    }
+  }
+  if (s_report_ms && now >= s_next_report_us)
+  {
+    uint8_t data[PILLOW_STATUS_BYTES]; /* 周期状态载荷。 */
+    s_next_report_us = now + (int64_t)s_report_ms * 1000;
+    if (pillow_read_status(data))
+    {
+      (void)send_frame(conn, next_report_seq(), PILLOW_WIRE_CMD_PRESSURE, data, sizeof(data));
+    }
+  }
 }
 
 /**
@@ -233,9 +284,15 @@ int pillow_ble_gatt_send(uint16_t conn_handle, uint8_t cmd, const uint8_t *data,
 static void report_faults(struct ble_npl_event *event)
 {
   (void)event;
+  int64_t now = esp_timer_get_time(); /* 当前微秒时间。 */
+  if (s_rx.next && now - s_rx.started_at >= BLE_REASSEMBLY_TIMEOUT_US)
+  {
+    reset_rx();
+  }
   if (s_notify_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
     pillow_ble_security_can_transfer(s_notify_conn_handle))
   {
+    report_status(s_notify_conn_handle, now);
     for (unsigned i = 0; i < 8; ++i)
     {
       fault_report_stream_t pending = s_fault_stream; /* 可回滚的发送游标副本。 */
@@ -245,8 +302,8 @@ static void report_faults(struct ble_npl_event *event)
         s_fault_stream = pending;
         break;
       }
-      if (pillow_ble_gatt_send(
-            s_notify_conn_handle, PILLOW_WIRE_CMD_FAULT_EVENT, data, sizeof(data)) != 0)
+      if (send_frame(s_notify_conn_handle, next_report_seq(), PILLOW_WIRE_CMD_FAULT_EVENT, data,
+            sizeof(data)) != 0)
       {
         break;
       }
@@ -254,7 +311,7 @@ static void report_faults(struct ble_npl_event *event)
     }
   }
   int rc = ble_npl_callout_reset(
-    &s_fault_timer, ble_npl_time_ms_to_ticks32(200)); /* 有界发送周期，不改变采样周期。 */
+    &s_fault_timer, ble_npl_time_ms_to_ticks32(BLE_POLL_MS)); /* 有界发送周期，不改变采样周期。 */
   if (rc != 0)
   {
     ESP_LOGE(TAG, "Fault timer reset failed: rc=%d", rc);
@@ -353,192 +410,197 @@ static void log_command(const pillow_ble_command_t *command)
 }
 
 /**
- * @brief 解码已组装的 BLE 命令帧，记录命令并提交网络配置，发送表示收到命令的 ACK。
- * @param[in] conn_handle 连接 句柄。
- * @param[in] length 长度。
- * @return 无返回值。
- * @note 内部辅助函数，由本模块控制调用时序。
+ * @brief 解析完整业务数据并使用原请求序号回执。
+ * @param[in] conn 当前连接。
+ * @param[in] seq 请求序号。
+ * @param[in] cmd 请求命令字。
+ * @param[in] data 请求数据。
+ * @param[in] length 请求数据长度。
  */
-static void process_frame(uint16_t conn_handle, size_t length)
+static void process_frame(uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t *data, size_t length)
 {
-  pillow_ble_command_t command = { 0 };                   /* command：命令。 */
-  uint8_t cmd = s_rx.bytes[PILLOW_WIRE_FRAME_CMD_OFFSET]; /* cmd：命令。 */
-  if (!pillow_protocol_decode(
-        cmd, s_rx.bytes + PILLOW_WIRE_FRAME_DATA_OFFSET, length - HEX_MIN_BYTES, &command))
+  pillow_ble_command_t command = { 0 }; /* 共享的业务命令结构。 */
+  if (!pillow_protocol_decode(cmd, data, length, &command))
   {
-    ESP_LOGW(TAG, "HEX rejected: unsupported command or invalid data cmd=0x%02X", cmd);
+    uint8_t code = PILLOW_WIRE_RESULT_INVALID_PARAMETER; /* 已知命令的参数错误。 */
+    if (cmd == PILLOW_WIRE_CMD_RESERVED || cmd == 0 || cmd > PILLOW_WIRE_CMD_QUERY_FAULTS)
+    {
+      code = PILLOW_WIRE_RESULT_UNSUPPORTED;
+    }
+    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, code, NULL, 0);
     return;
   }
-  ESP_LOGI(TAG, "HEX parsed: cmd=0x%02X data_bytes=%zu", cmd, length - HEX_MIN_BYTES);
-  /* Intentionally bypass the business hook in diagnostic-only mode. */
+
   log_command(&command);
-  if (command.cmd == PILLOW_WIRE_CMD_SET_NETWORK && PILLOW_MQTT_ENABLED)
+  if (cmd == PILLOW_WIRE_CMD_SET_NETWORK)
   {
-    esp_err_t err = pillow_mqtt_configure(&command); /* err：错误码。 */
+    if (s_config_seq)
+    {
+      (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+      return;
+    }
+    uint32_t token = s_config_token % 0xFFFFFF + 1; /* 24 位任务编号，避开零值。 */
+    esp_err_t err = pillow_mqtt_configure(&command, token, config_completed); /* 任务提交结果。 */
     if (err != ESP_OK)
     {
-      ESP_LOGW(TAG, "Network configuration not queued: %s", esp_err_to_name(err));
+      uint8_t code = PILLOW_WIRE_RESULT_BUSY; /* 配网工作槽不可用。 */
+      if (err == ESP_ERR_INVALID_ARG)
+      {
+        code = PILLOW_WIRE_RESULT_INVALID_PARAMETER;
+      }
+      else if (err == ESP_ERR_NOT_SUPPORTED)
+      {
+        code = PILLOW_WIRE_RESULT_UNSUPPORTED;
+      }
+      (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, code, NULL, 0);
       return;
     }
-    ESP_LOGI(TAG, "Network configuration queued; ACK confirms receipt, not connection success");
+    s_config_token = token;
+    s_config_seq = seq;
   }
-  int rc = pillow_ble_gatt_send(
-    conn_handle, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES); /* rc：返回码。 */
-  if (rc)
+
+  (void)send_frame(conn, seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+  switch (cmd)
   {
-    ESP_LOGW(TAG, "HEX ACK not sent: cmd=0x%02X rc=%d", cmd, rc);
-  }
-  else
+  case PILLOW_WIRE_CMD_QUERY_PRESSURE:
   {
-    ESP_LOGI(TAG, "HEX receipt ACK sent: cmd=0x80 original_cmd=0x%02X", cmd);
-    if (cmd == PILLOW_WIRE_CMD_QUERY_FAULTS)
+    uint8_t status[PILLOW_STATUS_BYTES]; /* 实测压力状态载荷。 */
+    if (pillow_read_status(status))
     {
-      uint8_t data[FAULT_REPORT_QUERY_BYTES];  /* 同一活动集合的查询结果。 */
-      size_t bytes = fault_report_query(data); /* 含0x84固定结果前缀。 */
-      rc = pillow_ble_gatt_send(conn_handle, PILLOW_WIRE_CMD_RESULT, data, bytes);
-      if (rc != 0)
+      (void)send_frame(conn, seq, PILLOW_WIRE_CMD_PRESSURE, status, sizeof(status));
+    }
+    else
+    {
+      (void)send_result(
+        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
+    }
+    break;
+  }
+  case PILLOW_WIRE_CMD_SET_NETWORK:
+    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK, NULL, 0);
+    break;
+  case PILLOW_WIRE_CMD_SET_REPORTING:
+    s_report_ms = command.reporting.period_ms;
+    s_next_report_us = esp_timer_get_time() + (int64_t)s_report_ms * 1000;
+    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, NULL, 0);
+    break;
+  case PILLOW_WIRE_CMD_QUERY_NETWORK:
+  {
+    uint8_t status[2]; /* Wi-Fi 和 MQTT 网络状态。 */
+    pillow_mqtt_get_network_status(status);
+    (void)send_result(
+      conn, seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, status, sizeof(status));
+    break;
+  }
+  case PILLOW_WIRE_CMD_QUERY_FAULTS:
+  {
+    static uint8_t faults[FAULT_REPORT_QUERY_BYTES]; /* 主机任务持有的活动故障快照。 */
+    size_t bytes = fault_report_query(faults);       /* 实际载荷长度。 */
+    if (bytes <= PILLOW_BLE_V2_DATA_MAX)
+    {
+      (void)send_frame(conn, seq, PILLOW_WIRE_CMD_RESULT, faults, bytes);
+    }
+    else
+    {
+      (void)send_result(
+        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_STORAGE, NULL, 0);
+    }
+    break;
+  }
+  case PILLOW_WIRE_CMD_QUERY_SETTINGS:
+  {
+    uint8_t type = command.query_type; /* 查询失败时也需回填的设置类型。 */
+    if (type == PILLOW_WIRE_QUERY_ALL)
+    {
+      for (type = PILLOW_WIRE_QUERY_BASIC; type <= PILLOW_WIRE_QUERY_PRESSURE; ++type)
       {
-        ESP_LOGW(TAG, "Fault query response failed: rc=%d", rc);
+        (void)send_result(
+          conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
       }
     }
+    else
+    {
+      (void)send_result(
+        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
+    }
+    break;
+  }
+  case PILLOW_WIRE_CMD_QUERY_DEVICE:
+    (void)send_result(
+      conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
+    break;
+  default:
+    (void)send_result(
+      conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
+    break;
   }
 }
 
 /**
- * @brief 移除接收缓冲区前部已消费或无效的字节，将剩余数据前移以继续组帧。
- * @param[in] count 数量。
- * @return 无返回值。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static void discard_prefix(size_t count)
-{
-  s_rx.length -= count;
-  memmove(s_rx.bytes, s_rx.bytes + count, s_rx.length);
-}
-
-/**
- * @brief 逐字节组装 BLE 帧，检查帧头、长度、版本和 CRC，处理完整帧并丢弃无效前缀。
- * @param[in] conn_handle 连接 句柄。
- * @param[in] byte 字节。
- * @param[in] now 当前时间。
- * @return 无返回值。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static void receive_hex_byte(uint16_t conn_handle, uint8_t byte, int64_t now)
-{
-  if (s_rx.length == 0)
-  {
-    s_rx.started_at = now;
-  }
-  s_rx.bytes[s_rx.length++] = byte;
-  s_rx.last_part_at = now;
-  for (;;)
-  {
-    if (s_rx.length && s_rx.bytes[0] != PILLOW_WIRE_FRAME_MAGIC)
-    {
-      discard_prefix(1);
-      continue;
-    }
-    if (s_rx.length < 2)
-    {
-      return;
-    }
-    if (s_rx.bytes[1] != PILLOW_WIRE_FRAME_MAGIC)
-    {
-      discard_prefix(1);
-      continue;
-    }
-    if (s_rx.length < 4)
-    {
-      return;
-    }
-    size_t length = read_be16(s_rx.bytes + PILLOW_WIRE_FRAME_LENGTH_OFFSET); /* length：长度。 */
-    if (length < HEX_MIN_BYTES || length > HEX_MAX_BYTES)
-    {
-      ESP_LOGW(TAG, "HEX rejected: invalid frame length=%zu", length);
-      discard_prefix(1);
-      continue;
-    }
-    if (s_rx.length > PILLOW_WIRE_FRAME_VERSION_OFFSET &&
-      s_rx.bytes[PILLOW_WIRE_FRAME_VERSION_OFFSET] != PILLOW_WIRE_FRAME_VERSION)
-    {
-      ESP_LOGW(TAG, "HEX rejected: unsupported protocol version");
-      discard_prefix(1);
-      continue;
-    }
-    if (s_rx.length < length)
-    {
-      return;
-    }
-    uint16_t calculated_crc = pillow_protocol_crc16(
-      s_rx.bytes, length - PILLOW_WIRE_FRAME_CRC_BYTES); /* calculated_crc：calculated CRC。 */
-    uint16_t received_crc =
-      read_be16(s_rx.bytes + length - PILLOW_WIRE_FRAME_CRC_BYTES); /* received_crc：已接收 CRC。 */
-    if (calculated_crc != received_crc)
-    {
-      ESP_LOGW(TAG, "HEX rejected: CRC mismatch calculated=0x%04X received=0x%04X",
-        (unsigned)calculated_crc, (unsigned)received_crc);
-      discard_prefix(1);
-      continue;
-    }
-    process_frame(conn_handle, length);
-    discard_prefix(length);
-  }
-}
-
-/**
- * @brief 检查 BLE 加密状态和组帧超时，从写入载荷分块取出字节并交给协议组帧器。
- * @param[in] conn_handle 连接 句柄。
- * @param[in] attr_handle attr 句柄。
- * @param[in] payload payload。
- * @return 返回 int 类型的计算或查询结果，具体取值见实现。
- * @note 内部辅助函数，由本模块控制调用时序。
+ * @brief 校验单条 GATT 写入并重组连续的 V2 数据片段。
+ * @param[in] conn_handle 当前连接。
+ * @param[in] attr_handle 写入特征句柄。
+ * @param[in] payload 单片物理帧。
+ * @return GATT 层接收结果。格式错误丢弃且无业务回执。
  */
 static int receive_write(uint16_t conn_handle, uint16_t attr_handle, const struct os_mbuf *payload)
 {
+  (void)attr_handle;
   if (!pillow_ble_security_can_transfer(conn_handle))
   {
     reset_rx();
-    ESP_LOGW(TAG, "BLE command rejected: link not encrypted conn=%u", conn_handle);
     return BLE_ATT_ERR_INSUFFICIENT_ENC;
   }
-  uint8_t chunk[64];                          /* chunk：分块。 */
-  const int length = OS_MBUF_PKTLEN(payload); /* length：长度。 */
-  const int64_t now = esp_timer_get_time();   /* now：当前时间。 */
-  if (s_rx.length && (now - s_rx.last_part_at >= 10000000 || now - s_rx.started_at >= 60000000))
+  if (s_notify_conn_handle != conn_handle)
   {
-    ESP_LOGW(TAG, "HEX receive timeout; resetting partial frame");
+    reset_rx();
+    return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+  }
+  uint16_t mtu = ble_att_mtu(conn_handle);   /* 实际协商 MTU。 */
+  uint16_t length = OS_MBUF_PKTLEN(payload); /* 本次写入的字节数。 */
+  int64_t now = esp_timer_get_time();        /* 本片接收时间。 */
+  pillow_ble_v2_frame_t part;                /* 已校验的物理帧描述。 */
+  if (mtu < BLE_ATT_MTU_DFLT || length > mtu - 3 || length > sizeof(s_physical_frame) ||
+    os_mbuf_copydata(payload, 0, length, s_physical_frame) ||
+    !pillow_protocol_ble_v2_decode(s_physical_frame, length, &part) || part.seq > 0x7F)
+  {
+    reset_rx();
+    ESP_LOGW(TAG, "BLE HEX V2 rejected physical frame");
+    return 0;
+  }
+  if (s_rx.next && now - s_rx.started_at >= BLE_REASSEMBLY_TIMEOUT_US)
+  {
     reset_rx();
   }
-  ESP_LOGI(
-    TAG, "HEX Write: conn=%u attr=%u len=%d", (unsigned)conn_handle, (unsigned)attr_handle, length);
-  for (int offset = 0; offset < length;)
+  if (part.ctrl == 0)
   {
-    int count = length - offset; /* count：数量。 */
-    if (count > (int)sizeof(chunk))
-    {
-      count = sizeof(chunk);
-    }
-    if (os_mbuf_copydata(payload, offset, count, chunk))
-    {
-      ESP_LOGE(TAG, "HEX Write copy failed: offset=%d count=%d", offset, count);
-      reset_rx();
-      return BLE_ATT_ERR_UNLIKELY;
-    }
-    for (int i = 0; i < count; ++i)
-    {
-      receive_hex_byte(conn_handle, chunk[i], now);
-    }
-    offset += count;
+    reset_rx();
+    process_frame(conn_handle, part.seq, part.cmd, part.data, part.length);
+    return 0;
   }
-  if (s_rx.length >= 4)
+  uint8_t index = part.ctrl & PILLOW_BLE_V2_INDEX_MASK; /* 本片索引。 */
+  if (index != s_rx.next || (index && (part.seq != s_rx.seq || part.cmd != s_rx.cmd)) ||
+    part.length > sizeof(s_rx.data) - s_rx.length)
   {
-    ESP_LOGI(TAG, "HEX RX pending: buffered=%zu expected=%u", s_rx.length,
-      (unsigned)read_be16(s_rx.bytes + PILLOW_WIRE_FRAME_LENGTH_OFFSET));
+    reset_rx();
+    return 0;
+  }
+  if (index == 0)
+  {
+    s_rx.seq = part.seq;
+    s_rx.cmd = part.cmd;
+    s_rx.started_at = now;
+  }
+  memcpy(s_rx.data + s_rx.length, part.data, part.length);
+  s_rx.length += part.length;
+  if (part.ctrl & PILLOW_BLE_V2_MORE)
+  {
+    s_rx.next = index + 1;
   }
   else
   {
-    ESP_LOGI(TAG, "HEX RX end: buffered=%zu (0=consumed or no frame header)", s_rx.length);
+    process_frame(conn_handle, part.seq, part.cmd, s_rx.data, s_rx.length);
+    reset_rx();
   }
   return 0;
 }
@@ -552,8 +614,7 @@ static int receive_write(uint16_t conn_handle, uint16_t attr_handle, const struc
  * @return 返回 int 类型的计算或查询结果，具体取值见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
-static int characteristic_access(
-  uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+static int characteristic_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
   (void)arg;
 #if PILLOW_BLE_SECURITY_ENABLED
@@ -654,13 +715,13 @@ esp_err_t pillow_ble_gatt_init(const uint8_t factory_mac[6])
   }
   ESP_LOGI(TAG, "Custom GATT service queued: %s", PILLOW_BLE_SERVICE_UUID_STR);
   ESP_LOGI(TAG, "BLE device_id=%s", s_device_id);
-  ESP_LOGI(TAG, "BLE transport: HEX A5 A5, version=01, CRC-16/CCITT-FALSE");
+  ESP_LOGI(TAG, "BLE transport: HEX A5 A5, version=02, CRC-16/CCITT-FALSE");
   rc = ble_npl_callout_init(&s_fault_timer, nimble_port_get_dflt_eventq(), report_faults, NULL);
   if (rc != 0)
   {
     return ESP_FAIL;
   }
-  rc = ble_npl_callout_reset(&s_fault_timer, ble_npl_time_ms_to_ticks32(200));
+  rc = ble_npl_callout_reset(&s_fault_timer, ble_npl_time_ms_to_ticks32(BLE_POLL_MS));
   if (rc != 0)
   {
     return ESP_FAIL;

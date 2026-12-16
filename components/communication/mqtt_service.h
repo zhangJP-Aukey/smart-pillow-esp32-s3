@@ -21,14 +21,29 @@
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t pillow_mqtt_init(void);
-/* Copies configuration into a bounded queue; safe from the NimBLE host task. */
+/**
+ * @brief 从网络任务返回异步配网结果。
+ * @param[in] token 原请求编号。
+ * @param[in] result 协议结果码。
+ */
+typedef void (*pillow_mqtt_config_done_t)(uint32_t token, uint8_t result);
+
 /**
  * @brief 校验网络配置命令，独占配置槽并将候选配置提交给网络工作任务。
  * @param[in] command 命令。
+ * @param[in] token 用于识别配网结果的编号。
+ * @param[in] done 在网络任务中调用的完成回调。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command);
+esp_err_t pillow_mqtt_configure(
+  const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done);
+
+/**
+ * @brief 读取 Wi-Fi 和 MQTT 的协议状态值。
+ * @param[out] status 依次写入 Wi-Fi 和 MQTT 状态。
+ */
+void pillow_mqtt_get_network_status(uint8_t status[2]);
 /* Called on the NimBLE host task after authorization/subscription changes. */
 /**
  * @brief 设置或清除 BLE 优先事件位，供 MQTT 下行命令仲裁使用。

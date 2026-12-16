@@ -6,6 +6,14 @@ config PILLOW_MQTT_TLS
     select MBEDTLS_CERTIFICATE_BUNDLE
 
 
+config PILLOW_OTA_HTTP_ORIGIN
+    string "Allowed OTA firmware HTTP origin (no trailing slash)"
+    default "http://192.168.1.103:8000"
+
+config PILLOW_OTA_REPORT_URL
+    string "OTA HTTP report endpoint"
+    default "http://192.168.1.103:8000/api/v1/ota/report"
+
 config PILLOW_ZONE_COUNT
     int "Logical pressure zone count"
     range 1 18

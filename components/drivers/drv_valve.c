@@ -5,6 +5,7 @@
  * @date 2026-12-08
  */
 #include "drv_valve.h"
+#include "board_pressure.h"
 #include "board_init.h"
 #include "drv_pump.h"
 #include "driver/gpio.h"
@@ -36,6 +37,15 @@ static uint64_t s_configured_pins; /* s_configured_pins：配置完成标志 引
  */
 static void publish(void)
 {
+  uint64_t gpio_mask = 0; /* 将开阀命令从阀表索引转换为 GPIO 编号。 */
+  for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]); ++i)
+  {
+    if (s_status.commanded_mask & (1U << i))
+    {
+      gpio_mask |= 1ULL << s_pins[i];
+    }
+  }
+  s_status.commanded_gpio_mask = gpio_mask;
   portENTER_CRITICAL(&s_lock);
   s_published = s_status;
   portEXIT_CRITICAL(&s_lock);
@@ -210,7 +220,7 @@ esp_err_t drv_valve_select_inflate(uint8_t channel)
 }
 
 /**
- * @brief 全关后打开一个分区和GV01、GV02或VENT中的一个公共阀，失败时回退全关。
+ * @brief 全关后按板级气路打开所需阀，失败时回退全关。
  * @param[in] channel 逻辑通道0..7。
  * @param[in] route 充气、抽气放气或自然放气。
  * @return ESP_OK成功，其他值为参数、权限或输出错误。
@@ -240,6 +250,37 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
     publish();
     return ESP_ERR_INVALID_STATE;
   }
+#ifdef BOARD_USE_XS142
+  /* 充气仅开 K2，泄气先开 K1 再开 K2。 */
+  if (channel >= BOARD_ZONE_COUNT)
+  {
+    return ESP_ERR_NOT_SUPPORTED;
+  }
+  uint16_t outputs = BOARD_INFLATE_MASK; /* 本次需要打开的物理阀。 */
+  if (route == DRV_VALVE_ROUTE_VENT)
+  {
+    outputs = BOARD_VENT_MASK;
+  }
+  else if (route == DRV_VALVE_ROUTE_EXTRACT)
+  {
+#ifdef PILLOW_G1_CYCLE_TEST
+    outputs = BOARD_EXTRACT_MASK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+  }
+  for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]) && err == ESP_OK; ++i)
+  {
+    if (outputs & (1U << i))
+    {
+      err = write_pin(i, true);
+      if (err == ESP_OK)
+      {
+        s_status.commanded_mask |= 1U << i;
+      }
+    }
+  }
+#else
   unsigned common = 8 + (unsigned)route; /* 8=GV01，9=GV02，10=VENT，只开一个公共阀。 */
   err = write_pin(common, true);
   if (err == ESP_OK)
@@ -251,6 +292,7 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
       s_status.commanded_mask |= 1U << channel;
     }
   }
+#endif
   if (err != ESP_OK)
   {
     (void)close_all();

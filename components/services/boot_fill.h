@@ -13,7 +13,7 @@
 /* Application pressures in Pa: skip >= target at boot/selection,
  * otherwise keep the current channel inflating until target + offset. */
 #define PILLOW_BOOT_FILL_TARGET_PA 3000
-#define PILLOW_BOOT_FILL_OFFSET_PA 1000
+#define PILLOW_BOOT_FILL_OFFSET_PA 500
 #define PILLOW_BOOT_FILL_STOP_PA (PILLOW_BOOT_FILL_TARGET_PA + PILLOW_BOOT_FILL_OFFSET_PA)
 
 /* C3 application sequencing defaults, not electrical safety qualifications.

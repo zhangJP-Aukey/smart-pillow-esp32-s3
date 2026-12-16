@@ -1,0 +1,32 @@
+/**
+ * @file board_pressure.h
+ * @brief 压力传感器选型与板级参数。
+ * @author zhang
+ * @date 2026-12-15
+ */
+#pragma once
+
+/* 默认 XS142D020，注释下一行切回 GZP5859D-C。 */
+#define BOARD_USE_XS142
+
+#ifdef BOARD_USE_XS142
+/* 未验证：按现有正压气路配置，待核对完整后缀及实板。 */
+#define BOARD_PRESSURE_ADDRESS 0x6D
+/* 单路试装板，U3 接 CH0，K1 泄气，K2 连接 G1。阀动作未实测。 */
+#define BOARD_ZONE_COUNT 1
+/* 临时 G1 充放气测试，注释下一行恢复单次充气。 */
+//#define PILLOW_G1_CYCLE_TEST
+#define BOARD_INFLATE_MASK (1U << 1)
+#define BOARD_VENT_MASK ((1U << 0) | BOARD_INFLATE_MASK)
+/* 未实板验证：按驱动阀表索引置位，抽气时只打开 ZV02、GV01 和 GV02。 */
+#define BOARD_EXTRACT_MASK (BOARD_INFLATE_MASK | (1U << 8) | (1U << 9))
+#define BOARD_XS_FULLSCALE_PA 32768 /* V1.1 第 5 页，2^14 < 20000 < 2^15。 */
+#else
+/* 保留原 GZP5859D-C 配置。 */
+#define BOARD_PRESSURE_ADDRESS 0x58
+#define BOARD_ZONE_COUNT 8
+#endif
+
+#define BOARD_ZONE_MASK ((1U << BOARD_ZONE_COUNT) - 1U)
+#define BOARD_PRESSURE_MIN_PA 0
+#define BOARD_PRESSURE_MAX_PA 20000

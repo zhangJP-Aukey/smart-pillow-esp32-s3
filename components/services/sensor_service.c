@@ -9,17 +9,27 @@
 #include "fault_report.h"
 #include "imu_service.h"
 #include "boot_fill.h"
+#include "board_pressure.h"
+#ifdef BOARD_USE_XS142
+#include "drv_xs142_sensor.h"
+#define drv_pressure_init drv_xs142_init
+#define drv_pressure_read_all drv_xs142_read_all
+#define drv_pressure_zero_request drv_xs142_zero_request
+#define drv_pressure_zero_status drv_xs142_zero_status
+#else
 #include "drv_gzp5859_sensor.h"
+#endif
 #include "device_state.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <string.h>
-static SemaphoreHandle_t s_mutex;            /* s_mutex：互斥锁。 */
-static bool s_driver_ready;                  /* s_driver_ready：驱动 就绪标志。 */
-static pillow_pressure_frame_t s_frame;      /* s_frame：帧。 */
-static uint8_t s_last_valid = 0xff;          /* s_last_valid：上次 有效标志。 */
+static SemaphoreHandle_t s_mutex; /* s_mutex：互斥锁。 */
+static bool s_driver_ready;       /* s_driver_ready：驱动 就绪标志。 */
+static portMUX_TYPE s_cache_lock = portMUX_INITIALIZER_UNLOCKED; /* 仅保护已发布帧。 */
+static pillow_pressure_frame_t s_frame;                          /* s_frame：帧。 */
+static uint8_t s_last_valid = 0xff;                              /* s_last_valid：上次 有效标志。 */
 static esp_err_t s_last_init_error = ESP_OK; /* s_last_init_error：上次 初始化 错误。 */
 static int64_t s_retry_after_us;             /* s_retry_after_us：重试 之后 微秒。 */
 
@@ -85,12 +95,22 @@ void sensor_service_poll(void)
   }
   pillow_pressure_frame_t frame;       /* frame：帧。 */
   (void)drv_pressure_read_all(&frame); /* Partial success is carried per channel. */
+  portENTER_CRITICAL(&s_cache_lock);
   s_frame = frame;
+  portEXIT_CRITICAL(&s_cache_lock);
   xSemaphoreGive(s_mutex);
   device_state_publish_pressure(&frame);
+#ifdef BOARD_USE_XS142
+  static int64_t next_log_us; /* 首次有效和恢复时立即打印，持续有效时每秒一次。 */
+  if (frame.channel[0].valid && (!(s_last_valid & 1U) || frame.published_us >= next_log_us))
+  {
+    ESP_LOGI("pressure", "G1 pressure=%ldPa ",(long)frame.channel[0].pressure_pa);
+    next_log_us = frame.published_us + 1000000;
+  }
+#endif
   if (frame.valid_mask != s_last_valid)
   {
-    ESP_LOGI("pressure", "8-channel validity changed: 0x%02x", frame.valid_mask);
+    ESP_LOGI("pressure", "channel validity changed: 0x%02x", frame.valid_mask);
     s_last_valid = frame.valid_mask;
   }
 }
@@ -107,12 +127,9 @@ esp_err_t sensor_service_get_pressure_frame(pillow_pressure_frame_t *out)
   {
     return ESP_ERR_INVALID_ARG;
   }
-  if (!s_mutex || xSemaphoreTake(s_mutex, pdMS_TO_TICKS(5)) != pdTRUE)
-  {
-    return ESP_ERR_INVALID_STATE;
-  }
+  portENTER_CRITICAL(&s_cache_lock);
   *out = s_frame;
-  xSemaphoreGive(s_mutex);
+  portEXIT_CRITICAL(&s_cache_lock);
   int64_t now = esp_timer_get_time(); /* now：当前时间。 */
   for (unsigned i = 0; i < PILLOW_PRESSURE_COUNT; ++i)
   {
@@ -163,12 +180,10 @@ esp_err_t sensor_service_read(pillow_sensor_snapshot_t *snapshot)
   {
     snapshot->zone[i].pressure_pa = frame.channel[i].pressure_pa;
     snapshot->zone[i].timestamp_us = frame.channel[i].acquired_us;
-    snapshot->zone[i].quality =
-      frame.channel[i].valid ? PILLOW_QUALITY_VALID : PILLOW_QUALITY_INVALID;
-    snapshot->zone[i].error_code =
-      frame.channel[i].valid ? PILLOW_ERR_OK : PILLOW_ERR_SENSOR_MISSING;
+    snapshot->zone[i].quality = frame.channel[i].valid ? PILLOW_QUALITY_VALID : PILLOW_QUALITY_INVALID;
+    snapshot->zone[i].error_code = frame.channel[i].valid ? PILLOW_ERR_OK : PILLOW_ERR_SENSOR_MISSING;
   }
-  if (frame.valid_mask == 0xff)
+  if (frame.valid_mask == BOARD_ZONE_MASK)
   {
     return ESP_OK;
   }

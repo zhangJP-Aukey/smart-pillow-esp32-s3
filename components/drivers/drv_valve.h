@@ -39,7 +39,7 @@ typedef enum
 } drv_valve_route_t;
 
 /**
- * @brief 全关后仅打开目标通道及一个公共阀，确保GV01、GV02和VENT互斥。
+ * @brief 先关闭全部阀，再按板级配置打开目标气路所需的阀。
  * @param[in] channel 逻辑通道0..7。
  * @param[in] route 充气、抽气放气或自然放气路由。
  * @return ESP_OK成功，其他值为参数或输出错误。
@@ -51,8 +51,9 @@ typedef struct
 {
   bool initialized, inhibited,
     faulted;               /* initialized：初始化标志；inhibited：禁能标志；faulted：故障标志。 */
-  uint16_t commanded_mask; /* commanded_mask：命令状态 位掩码。 */
-  esp_err_t last_error;    /* last_error：上次 错误。 */
+  uint16_t commanded_mask; /* 开阀命令位图，按驱动阀表索引置位。 */
+  uint64_t commanded_gpio_mask; /* 同一开阀命令按实际 GPIO 编号置位。 */
+  esp_err_t last_error;         /* last_error：上次 错误。 */
 } drv_valve_status_t;
 
 /* Mutating APIs belong to the Core1 actuator owner; get_status is read-only.

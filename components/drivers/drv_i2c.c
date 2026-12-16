@@ -7,6 +7,7 @@
 #include "sdkconfig.h"
 #include "drv_tca9548a.h"
 #include "drv_i2c.h"
+#include "board_pressure.h"
 #include "board_i2c.h"
 #include "board_init.h"
 #include "driver/gpio.h"
@@ -453,10 +454,9 @@ esp_err_t drv_i2c_get_config(drv_i2c_config_t *out)
     .timeout_ms = CONFIG_PILLOW_I2C_TIMEOUT_MS,
     .lock_timeout_ms = CONFIG_PILLOW_I2C_LOCK_TIMEOUT_MS,
     .mux_address = 0x70,
-    .pressure_address = 0x58,
+    .pressure_address = BOARD_PRESSURE_ADDRESS,
     .pressure_channel = { 0, 1, 2, 3, 4, 5, 6, 7 },
-    /* 00020KPP positive range, GZP V1.2 naming rule p20. */
-    .pressure_min_pa = 0,
-    .pressure_max_pa = 20000 };
+    .pressure_min_pa = BOARD_PRESSURE_MIN_PA,
+    .pressure_max_pa = BOARD_PRESSURE_MAX_PA };
   return ESP_OK;
 }

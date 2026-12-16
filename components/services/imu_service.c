@@ -71,9 +71,8 @@ void imu_service_poll(void)
     esp_err_t status = imu_service_get_sample(&snapshot); /* status：状态。 */
     ESP_LOGI("imu", "valid=%d raw=%d,%d,%d g=%.4f,%.4f,%.4f ODR=%lu mHz status=%s", snapshot.valid,
       snapshot.raw[0], snapshot.raw[1], snapshot.raw[2], snapshot.acceleration_g[0],
-      snapshot.acceleration_g[1], snapshot.acceleration_g[2], (unsigned long)snapshot.odr_millihz,
-      esp_err_to_name(status));
-    s_log_after = now + 5000000;
+      snapshot.acceleration_g[1], snapshot.acceleration_g[2], (unsigned long)snapshot.odr_millihz,esp_err_to_name(status));
+    s_log_after = now + 10000000;
   }
 }
 

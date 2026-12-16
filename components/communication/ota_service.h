@@ -6,6 +6,21 @@
  */
 #pragma once
 #include "esp_err.h"
+#include "protocol_parser.h"
+#ifndef PILLOW_CLOUD_OTA_ENABLED
+#define PILLOW_CLOUD_OTA_ENABLED 1 /* 本版 MQTT 触发的 HTTP OTA，置 0 关闭。 */
+#endif
+/**
+ * @brief 接受云端升级请求。
+ * @param[in] cmd 完整固件地址与摘要。
+ * @return MQTT 业务结果码。
+ */
+uint8_t pillow_ota_request_cloud(const pillow_ota_command_t *cmd);
+/**
+ * @brief 判断配网是否需等待升级完成。
+ * @return 正在下载或启动验收时为真。
+ */
+bool pillow_ota_is_busy(void);
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -27,7 +42,7 @@ esp_err_t pillow_ota_service_init(void);
 #define PILLOW_OTA_BOOT_TEST 0
 #if PILLOW_OTA_BOOT_TEST
 /* 仅供当前OTA流程测试；不写入NVS，删除测试宏后不编译这些凭据。 */
-#define PILLOW_OTA_TEST_WIFI_SSID "xiangmuqibu"//"xiangmuqibu_5G"
+#define PILLOW_OTA_TEST_WIFI_SSID "xiangmuqibu" //"xiangmuqibu_5G"
 #define PILLOW_OTA_TEST_WIFI_PASSWORD "Xiangmuqibu0125"
 /**
  * @brief BLE广播首次启动成功后锁存测试流程就绪标志。

@@ -9,6 +9,12 @@
 #include "boot_fill.h"
 #include "drv_pump.h"
 #include "drv_valve.h"
+#include "board_pressure.h"
+#ifdef BOARD_USE_XS142
+#define TARGET_ACTIVE_DEFLATE 0
+#else
+#define TARGET_ACTIVE_DEFLATE PILLOW_ENABLE_ACTIVE_DEFLATE
+#endif
 #include "sensor_service.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -185,7 +191,7 @@ esp_err_t pressure_target_bind_owner(void)
  */
 esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
 {
-  if (!request || !request->id || !request->mask)
+  if (!request || !request->id || !request->mask || (request->mask & ~BOARD_ZONE_MASK))
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -340,16 +346,19 @@ bool pressure_target_poll(void)
     return true;
   }
   int32_t pressure = frame.channel[s_channel].pressure_pa; /* 当前滤波压力。 */
-  int32_t raw = frame.channel[s_channel].unfiltered_pa -
-    frame.channel[s_channel].zero_offset_pa;                      /* 零点修正的原始压力。 */
+  int32_t raw = frame.channel[s_channel].unfiltered_pa - frame.channel[s_channel].zero_offset_pa; /* 零点修正的原始压力。 */
   int32_t difference = s_request.target_pa[s_channel] - pressure; /* 静态目标差值。 */
   if (s_phase != TARGET_WAIT_SAMPLE)
   {
+#ifdef BOARD_USE_XS142
+    uint16_t expected = s_inflate ? BOARD_INFLATE_MASK : BOARD_VENT_MASK; /* K2 或 K1 与 K2。 */
+#else
     uint16_t common = s_inflate ?
       DRV_VALVE_GV01_MASK :
-      (PILLOW_ENABLE_ACTIVE_DEFLATE ? DRV_VALVE_GV02_MASK :
-                                      DRV_VALVE_VENT_MASK); /* 当前公共路由。 */
-    if (valve.commanded_mask != ((1U << s_channel) | common))
+      (TARGET_ACTIVE_DEFLATE ? DRV_VALVE_GV02_MASK : DRV_VALVE_VENT_MASK); /* 当前公共路由。 */
+    uint16_t expected = (1U << s_channel) | common;                        /* 原八路阀组。 */
+#endif
+    if (valve.commanded_mask != expected)
     {
       finish("OUTPUT_ERROR", false);
       return true;
@@ -417,14 +426,14 @@ bool pressure_target_poll(void)
     return true;
   }
   s_inflate = difference > 0;
-  s_use_pump = s_inflate || PILLOW_ENABLE_ACTIVE_DEFLATE;
+  s_use_pump = s_inflate || TARGET_ACTIVE_DEFLATE;
   s_cutoff_pa = s_request.target_pa[s_channel] + (s_inflate ? PILLOW_BOOT_FILL_OFFSET_PA : 0);
   esp_err_t err = stop_outputs(); /* 换路前的关断结果。 */
   if (err == ESP_OK)
   {
     err = drv_valve_select_route(s_channel,
       s_inflate ? DRV_VALVE_ROUTE_INFLATE :
-                  (PILLOW_ENABLE_ACTIVE_DEFLATE ? DRV_VALVE_ROUTE_EXTRACT : DRV_VALVE_ROUTE_VENT));
+                  (TARGET_ACTIVE_DEFLATE ? DRV_VALVE_ROUTE_EXTRACT : DRV_VALVE_ROUTE_VENT));
   }
   if (err != ESP_OK)
   {
@@ -436,7 +445,7 @@ bool pressure_target_poll(void)
   ESP_LOGI("target", "id=%lu G%u pressure=%ld target=%ld cutoff=%ld mode=%s pump=%d",
     (unsigned long)s_request.id, s_channel + 1, (long)pressure,
     (long)s_request.target_pa[s_channel], (long)s_cutoff_pa,
-    s_inflate ? "INFLATE" : (PILLOW_ENABLE_ACTIVE_DEFLATE ? "EXTRACT" : "VENT"), s_use_pump);
+    s_inflate ? "INFLATE" : (TARGET_ACTIVE_DEFLATE ? "EXTRACT" : "VENT"), s_use_pump);
   return true;
 }
 

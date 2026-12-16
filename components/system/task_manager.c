@@ -18,7 +18,8 @@ static const pillow_task_spec_t s_specs[PILLOW_TASK_COUNT] = {
   [PILLOW_TASK_SAFETY] = { "safety_supervisor", CORE_CONTROL, 19, 4096, 10 },
   [PILLOW_TASK_ACTUATOR] = { "actuator_owner", CORE_CONTROL, 18, 4096, 5 },
   [PILLOW_TASK_ADC] = { "adc_acquire", CORE_CONTROL, 17, 4096, 10 },
-  [PILLOW_TASK_PRESSURE] = { "pressure_acq", CORE_CONTROL, 16, 6144,CONFIG_PILLOW_SENSOR_PERIOD_MS },
+  [PILLOW_TASK_PRESSURE] = { "pressure_acq", CORE_CONTROL, 16, 6144,
+    CONFIG_PILLOW_SENSOR_PERIOD_MS },
   [PILLOW_TASK_CONTROL] = { "airbag_control", CORE_CONTROL, 15, 4096, 20 },
   [PILLOW_TASK_IMU] = { "imu_acquire", CORE_CONTROL, 12, 4096, 20 },
   [PILLOW_TASK_UI] = { "ui_owner", CORE_CONTROL, 6, 3072, 20 },
@@ -26,9 +27,11 @@ static const pillow_task_spec_t s_specs[PILLOW_TASK_COUNT] = {
   [PILLOW_TASK_PROTOCOL] = { "protocol_worker", CORE_COMM, 8, 6144, 100 },
   [PILLOW_TASK_NETWORK] = { "pillow_mqtt", CORE_COMM, 5, 8192, 100 },
   [PILLOW_TASK_STORAGE] = { "storage_worker", CORE_COMM, 4, 4096, 1000 },
-  [PILLOW_TASK_OTA] = { "ota_worker", CORE_COMM, 3, 8192, 1000 },
+  [PILLOW_TASK_OTA_REPORT] = { "ota_report", CORE_COMM, 3, 8192, 500 },
+  [PILLOW_TASK_OTA] = { "ota_worker", CORE_COMM, 3, 10240, 1000 },
   [PILLOW_TASK_DIAGNOSTICS] = { "diagnostic", CORE_COMM, 2, 4096, 10000 },
-  [PILLOW_TASK_BLE] = { "pillow_ble", CORE_COMM, configMAX_PRIORITIES - 4,CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, 0 },
+  [PILLOW_TASK_BLE] = { "pillow_ble", CORE_COMM, configMAX_PRIORITIES - 4,
+    CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, 0 },
 }; /* s_specs：规格集合。 */
 
 typedef struct
