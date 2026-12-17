@@ -121,7 +121,7 @@ void adc_service_poll(void)
     return;
   }
   s_log_us = now + (int64_t)BOARD_ADC_LOG_PERIOD_MS * 1000;
-#if 1
+#if 0
   for (unsigned i = 0; i < DRV_ADC_COUNT; ++i)
   {
     const drv_adc_sample_t *sample = &snapshot.channel[i]; /* 当前通道独立结果。 */

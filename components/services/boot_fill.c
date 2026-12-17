@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include <inttypes.h>
 #include <limits.h>
+#include <stdio.h>
 
 _Static_assert(PILLOW_PRESSURE_COUNT == 8, "Boot fill requires eight pressure channels");
 _Static_assert(DRV_VALVE_CHANNEL_COUNT == 8, "Boot fill requires eight zone valves");
@@ -144,7 +145,7 @@ static void fail(esp_err_t err, const char *reason)
   if (err == ESP_ERR_TIMEOUT)
   {
     uint8_t channel = 0; /* 无法定位时报告设备级调节流程超时。 */
-    if (s_status.channel < BOARD_ZONE_COUNT)
+    if (s_status.channel < PILLOW_PRESSURE_COUNT)
     {
       channel = s_status.channel + 1;
     }
@@ -300,7 +301,10 @@ esp_err_t boot_fill_init(void)
 #endif
   s_deadline_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS * 1000;
   publish();
-#ifdef PILLOW_G1_CYCLE_TEST
+#ifdef BOARD_SHARED_BOOT_TEST
+  ESP_LOGI("boot_fill", "XS142 bags=%d fill=%dPa hold=%dms vent=%dPa", BOARD_BAG_COUNT,
+    BOARD_TEST_FILL_PA, BOARD_TEST_HOLD_MS, BOARD_TEST_VENT_PA);
+#elif defined(PILLOW_G1_CYCLE_TEST)
   ESP_LOGI("boot_fill", "G1 cycle 5000/1000/5000/500Pa, OFF 10s");
 #else
   ESP_LOGI("boot_fill", "enabled zones target=%dPa offset=%dPa cutoff=%dPa; wait initial pressures",
@@ -318,10 +322,10 @@ esp_err_t boot_fill_init(void)
  */
 static void cycle_poll(const drv_pump_status_t *pump)
 {
-  static unsigned step;            /* 四个动作的循环序号。 */
+  static unsigned step; /* 四个动作的循环序号。 */
   static const drv_valve_route_t routes[] = { DRV_VALVE_ROUTE_INFLATE, DRV_VALVE_ROUTE_VENT,
-    DRV_VALVE_ROUTE_INFLATE, DRV_VALVE_ROUTE_EXTRACT }; /* 按测试顺序选择气路。 */
-  const int32_t fill_pa = 5000; /* 两次充气的截止压力，单位 Pa。 */
+    DRV_VALVE_ROUTE_INFLATE, DRV_VALVE_ROUTE_EXTRACT };      /* 按测试顺序选择气路。 */
+  const int32_t fill_pa = 5000;                              /* 两次充气的截止压力，单位 Pa。 */
   const int32_t targets[] = { fill_pa, 1000, fill_pa, 500 }; /* 各动作截止压力，单位 Pa。 */
   static const char *const names[] = { "fill", "vent", "fill", "extract" }; /* 日志动作名。 */
   pillow_pressure_frame_t frame;                                            /* 当前压力帧。 */
@@ -438,6 +442,202 @@ static void cycle_poll(const drv_pump_status_t *pump)
 }
 #endif
 
+#ifdef BOARD_SHARED_BOOT_TEST
+_Static_assert(BOARD_BAG_COUNT == 8, "Eight bag test log layout");
+static bool s_venting;   /* 先按顺序充气，再按相同顺序自然泄气。 */
+static uint8_t s_seen;   /* 已经取得有效数据的支路。 */
+static int64_t s_log_us; /* 下一次动态压力日志时刻。 */
+
+/**
+ * @brief 输出八路最近一次测量值，未接通测量的支路显示 NA。
+ * @param[in] phase 当前阶段。
+ * @return 无。
+ */
+static void bag_log(const char *phase)
+{
+  char values[BOARD_BAG_COUNT][16]; /* 每路压力文本。 */
+  for (unsigned i = 0; i < BOARD_BAG_COUNT; ++i)
+  {
+    if (s_seen & (1U << i))
+    {
+      snprintf(values[i], sizeof(values[i]), "%ld", (long)s_status.final_pa[i]);
+    }
+    else
+    {
+      snprintf(values[i], sizeof(values[i]), "NA");
+    }
+  }
+  ESP_LOGI("pressure", "%s G%u last(Pa) G1=%s G2=%s G3=%s G4=%s G5=%s G6=%s G7=%s G8=%s", phase,
+    (unsigned)s_status.channel + 1, values[0], values[1], values[2], values[3], values[4],
+    values[5], values[6], values[7]);
+}
+
+/**
+ * @brief 逐路接通主路传感器，首次达到截止值即关断并切换支路。
+ * @param[in] pump 所有者轮询后的泵状态。
+ * @return 无。
+ * @note 仅由 Core1 执行，测量使用零点修正值，避免跨气囊滤波残留。
+ */
+static void bag_poll(const drv_pump_status_t *pump)
+{
+  int64_t now = esp_timer_get_time(); /* 单调时钟。 */
+  if (s_status.state == BOOT_FILL_SETTLE)
+  {
+    if (now < s_next_us)
+    {
+      return;
+    }
+    /* 全关等待结束后推进支路，最后一路充完直接转入第一路泄气。 */
+    if (s_status.channel + 1 < BOARD_BAG_COUNT)
+    {
+      ++s_status.channel;
+    }
+    else
+    {
+      s_status.channel = 0;
+      s_venting = true;
+    }
+    s_status.state = BOOT_FILL_SELECT;
+  }
+  const unsigned i = s_status.channel;                       /* 当前支路。 */
+  pillow_pressure_frame_t frame;                             /* 只读取 CH0。 */
+  esp_err_t err = sensor_service_get_pressure_frame(&frame); /* 快照状态。 */
+  now = esp_timer_get_time();
+  bool valid = err == ESP_OK && fresh(&frame, 0, now); /* 主路压力有效性。 */
+  if (s_status.state == BOOT_FILL_WAIT)
+  {
+    if (!valid)
+    {
+      if (now >= s_deadline_us)
+      {
+        fail(ESP_ERR_TIMEOUT, "main sensor startup");
+      }
+      return;
+    }
+    s_status.state = BOOT_FILL_SELECT;
+  }
+  if (!valid)
+  {
+    fail(ESP_ERR_INVALID_STATE, "main sensor stale");
+    return;
+  }
+  if (s_status.state == BOOT_FILL_SELECT)
+  {
+    if (pump->state != DRV_PUMP_STOPPED ||
+      drv_valve_select_route(i, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "bag isolation");
+      return;
+    }
+    s_status.state = BOOT_FILL_VALVE_WAIT;
+    s_next_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000;
+    s_deadline_us = s_next_us + (int64_t)PILLOW_BOOT_FILL_TIMEOUT_MS * 1000;
+    ESP_LOGI("bag", "G%u SELECT measure only, pump=0 A=0 B=0 ZV01=0", i + 1);
+    s_log_us = 0;
+    publish();
+    return;
+  }
+  if (now >= s_deadline_us)
+  {
+    fail(ESP_ERR_TIMEOUT, "bag adjustment");
+    return;
+  }
+  const bool active = s_status.state == BOOT_FILL_ACTIVE; /* 正在充气或自然泄气。 */
+  uint16_t expected = BOARD_BAG_MASK(i);                  /* 测压时只开支路。 */
+  if (active && s_venting)
+  {
+    expected |= BOARD_RELEASE_MASK;
+  }
+  else if (active)
+  {
+    expected |= DRV_VALVE_GV02_MASK;
+  }
+  drv_valve_status_t valve; /* 驱动命令状态，不能证明机械动作。 */
+  if (drv_valve_get_status(&valve) != ESP_OK || !valve.initialized || valve.faulted ||
+    valve.inhibited || valve.commanded_mask != expected ||
+    (active && !s_venting && pump->state != DRV_PUMP_STARTING && pump->state != DRV_PUMP_RUNNING) ||
+    ((!active || s_venting) && pump->state != DRV_PUMP_STOPPED))
+  {
+    fail(ESP_ERR_INVALID_STATE, "bag route or pump fault");
+    return;
+  }
+  const pillow_pressure_sample_t *sample = &frame.channel[0]; /* 主路的唯一测点。 */
+  if (sample->acquired_us < s_next_us)
+  {
+    return;
+  }
+  int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 当前气囊的主路读数。 */
+  if (s_status.state == BOOT_FILL_VALVE_WAIT)
+  {
+    s_status.initial_pa[i] = pa;
+  }
+  s_status.final_pa[i] = pa;
+  s_seen |= 1U << i;
+  bool reached = s_venting ? pa <= BOARD_TEST_VENT_PA : pa >= BOARD_TEST_FILL_PA; /* 单向截止。 */
+  /* 达到动态截止值后直接隔离，不重新接回原气囊补气或泄气。 */
+  if (reached)
+  {
+    if (stop_outputs() != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "bag shutdown");
+      return;
+    }
+    const int64_t off = esp_timer_get_time(); /* 每路泵阀关断后开始计时。 */
+    ESP_LOGI("bag", "G%u %s %s pressure=%ldPa ALL OFF", i + 1, s_venting ? "VENT" : "FILL",
+      active ? "STOP" : "SKIP", (long)pa);
+    bag_log(s_venting ? "vent complete" : "fill complete");
+    if (!s_venting)
+    {
+      s_status.filled_mask |= 1U << i;
+    }
+    if (i + 1 < BOARD_BAG_COUNT || !s_venting)
+    {
+      s_status.state = BOOT_FILL_SETTLE;
+      s_next_us = off + (int64_t)BOARD_TEST_HOLD_MS * 1000;
+      ESP_LOGI("boot_fill", "all OFF, hold %dms", BOARD_TEST_HOLD_MS);
+    }
+    else
+    {
+      s_status.state = BOOT_FILL_DONE;
+      ESP_LOGI("boot_fill", "eight bags complete, pump and valves OFF");
+    }
+    publish();
+    return;
+  }
+  if (!active)
+  {
+    if (s_venting)
+    {
+      err = drv_valve_select_route(i, DRV_VALVE_ROUTE_VENT);
+    }
+    else
+    {
+      err = drv_valve_enable_fill_b(i);
+      if (err == ESP_OK)
+      {
+        err = drv_pump_run(s_run_limit_ms);
+      }
+    }
+    if (err != ESP_OK)
+    {
+      fail(err, "bag start");
+      return;
+    }
+    s_status.state = BOOT_FILL_ACTIVE;
+    s_next_us = esp_timer_get_time();
+    ESP_LOGI("bag", "G%u %s START pressure=%ldPa target=%dPa cmd pump=%d A=0 B=%d ZV01=%d", i + 1,
+      s_venting ? "VENT" : "FILL", (long)pa, s_venting ? BOARD_TEST_VENT_PA : BOARD_TEST_FILL_PA,
+      !s_venting, !s_venting, s_venting);
+    publish();
+  }
+  if (now >= s_log_us)
+  {
+    bag_log(s_venting ? "vent" : "fill");
+    s_log_us = now + 1000000;
+  }
+}
+#endif
+
 /**
  * @brief 优先执行串口目标充放气，未接管时推进八路上电充气、停泵复测及故障关断重试。
  * @return 无返回值。
@@ -509,7 +709,10 @@ void boot_fill_poll(void)
     fail(ESP_ERR_INVALID_STATE, "power permission revoked");
     return;
   }
-#ifdef PILLOW_G1_CYCLE_TEST
+#ifdef BOARD_SHARED_BOOT_TEST
+  bag_poll(&pump);
+  return;
+#elif defined(PILLOW_G1_CYCLE_TEST)
   cycle_poll(&pump);
   return;
 #endif

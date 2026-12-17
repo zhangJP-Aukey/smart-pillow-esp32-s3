@@ -63,8 +63,7 @@ typedef struct
  * @return true 表示条件成立或操作成功；false 表示不成立或失败。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-bool pillow_protocol_decode(
-  uint8_t cmd, const uint8_t *data, size_t length, pillow_ble_command_t *out);
+bool pillow_protocol_decode(uint8_t cmd, const uint8_t *data, size_t length, pillow_ble_command_t *out);
 /**
  * @brief 按协议规定的 CRC16 算法逐字节累计校验值，供通信帧生成和验证使用。
  * @param[in] data 数据。

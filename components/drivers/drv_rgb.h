@@ -25,7 +25,7 @@
 
 #define DRV_RGB_DATA_GPIO BOARD_RGB_DATA_GPIO
 /**
- * @brief 初始化并发送灭灯帧。
+ * @brief 初始化并发送白灯帧。
  * @return ESP_OK成功，其他为资源或发送错误。
  * @note 仅由ui_owner调用。
  */
@@ -38,8 +38,8 @@ esp_err_t drv_rgb_init(void);
  */
 void drv_rgb_set_wifi_connected(bool connected);
 /**
- * @brief 读取连接及故障状态并刷新灯色。
+ * @brief 首次连接前保持白灯，蓝牙连接时亮蓝灯，断开时灭灯。
  * @return 无。
- * @note 仅由Core1 ui_owner调用；红大于绿大于蓝，否则灭。
+ * @note 仅由 Core1 ui_owner 调用，试装阶段暂停故障和 Wi-Fi 灯色提示。
  */
 void drv_rgb_poll(void);

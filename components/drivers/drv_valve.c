@@ -251,7 +251,18 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
     return ESP_ERR_INVALID_STATE;
   }
 #ifdef BOARD_USE_XS142
-  /* 充气仅开 K2，泄气先开 K1 再开 K2。 */
+#ifdef BOARD_SHARED_BOOT_TEST
+  if (channel >= BOARD_BAG_COUNT || route == DRV_VALVE_ROUTE_EXTRACT)
+  {
+    return ESP_ERR_NOT_SUPPORTED;
+  }
+  uint16_t outputs = BOARD_BAG_MASK(channel); /* 测压和充气只打开目标支路。 */
+  if (route == DRV_VALVE_ROUTE_VENT)
+  {
+    outputs |= BOARD_RELEASE_MASK;
+  }
+#else
+  /* 单路测试沿用原气路。 */
   if (channel >= BOARD_ZONE_COUNT)
   {
     return ESP_ERR_NOT_SUPPORTED;
@@ -269,6 +280,7 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
     return ESP_ERR_NOT_SUPPORTED;
 #endif
   }
+#endif
   for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]) && err == ESP_OK; ++i)
   {
     if (outputs & (1U << i))
@@ -301,6 +313,35 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
   }
   publish();
   return err;
+}
+
+/** @brief 保持当前气囊阀位，只拉高 GV02，参数与限制见头文件。 */
+esp_err_t drv_valve_enable_fill_b(uint8_t channel)
+{
+#ifdef BOARD_SHARED_BOOT_TEST
+  _Static_assert((1U << BOARD_FILL_B_INDEX) == DRV_VALVE_GV02_MASK, "GV02 index mismatch");
+  if (!owner() || !s_status.initialized || s_status.inhibited || s_status.faulted || !permitted() ||
+    channel >= BOARD_BAG_COUNT || s_status.commanded_mask != BOARD_BAG_MASK(channel))
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+  esp_err_t err = write_pin(BOARD_FILL_B_INDEX, true); /* 仅更新充气 B 阀。 */
+  if (err == ESP_OK)
+  {
+    s_status.commanded_mask |= DRV_VALVE_GV02_MASK;
+  }
+  else
+  {
+    (void)close_all();
+    s_status.last_error = err;
+    s_status.faulted = true;
+  }
+  publish();
+  return err;
+#else
+  (void)channel;
+  return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 /**

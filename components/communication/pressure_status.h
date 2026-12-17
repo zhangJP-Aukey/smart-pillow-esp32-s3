@@ -21,8 +21,7 @@
 static inline bool pillow_read_status(uint8_t data[PILLOW_STATUS_BYTES])
 {
   pillow_pressure_frame_t snapshot; /* 已检查采样龄期的压力快照。 */
-  if (sensor_service_get_pressure_frame(&snapshot) != ESP_OK ||
-    (snapshot.valid_mask & BOARD_ZONE_MASK) != BOARD_ZONE_MASK)
+  if (sensor_service_get_pressure_frame(&snapshot) != ESP_OK || (snapshot.valid_mask & BOARD_ZONE_MASK) != BOARD_ZONE_MASK)
   {
     return false;
   }

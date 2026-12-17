@@ -220,7 +220,7 @@ static void host_task(void *arg)
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t ble_advertising_init(void)
+esp_err_t pillow_ble_service_init(void)
 {
   if (s_started)
   {

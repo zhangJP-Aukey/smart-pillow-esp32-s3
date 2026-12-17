@@ -1,6 +1,6 @@
 /**
  * @file pressure_target.c
- * @brief 在Core1唯一所有者内执行串口目标调压，支持抽气或自然放气并停机复测。
+ * @brief 在Core1唯一所有者内执行多来源目标调压，支持抽气或自然放气并停机复测。
  * @author zhang
  * @date 2026-12-08
  */
@@ -29,9 +29,12 @@ typedef enum
   TARGET_DRIVING,
 } target_phase_t;
 
-static QueueHandle_t s_requests, s_results; /* 请求和结果队列，各自跨核传递副本。 */
-static SemaphoreHandle_t s_slots;           /* 最多8个未消费终态的请求，每个预约2条结果。 */
-static TaskHandle_t s_owner;                /* 与泵阀相同的Core1唯一所有者。 */
+static QueueHandle_t s_requests;                  /* 三个来源共用的调压命令队列。 */
+static QueueHandle_t s_results[TARGET_SOURCES];   /* 各自的结果队列，避免跨链路抢读。 */
+static SemaphoreHandle_t s_slots[TARGET_SOURCES]; /* 每个来源独立预约终态容量。 */
+static SemaphoreHandle_t s_pending; /* 普通目标最多四个排队，额外保留每个来源一个停止位置。 */
+static SemaphoreHandle_t s_stop_slots[TARGET_SOURCES];     /* 停止独立预约，收到终态后归还。 */
+static TaskHandle_t s_owner;                               /* 与泵阀相同的Core1唯一所有者。 */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED; /* 只读状态发布锁。 */
 static int s_sampling = -2;                                /* -2未接管，-1故障，0执行，1完成。 */
 static bool s_active, s_taken, s_inflate, s_use_pump;      /* 请求活动、接管、方向和泵需求。 */
@@ -72,16 +75,21 @@ static esp_err_t stop_outputs(void)
 }
 
 /**
- * @brief 将状态文本和请求号放入已预约容量的结果队列，保留终态供串口可靠消费。
+ * @brief 将状态文本和请求号放入已预约容量的结果队列，按来源返回终态。
  * @param[in] status 静态状态字符串。
  * @return 无返回值。
  * @note 每个请求仅产生RUNNING及一个终态，不在驱动轮询中阻塞。
  */
 static void report(const char *status)
 {
-  pressure_target_result_t result = { s_request.id, status }; /* 协议结果。 */
-  ESP_LOGI("target", "id=%lu status=%s", (unsigned long)s_request.id, status);
-  if (xQueueSend(s_results, &result, 0) != pdTRUE)
+  pressure_target_result_t result = { .source = s_request.source,
+    .session = s_request.session,
+    .stop = s_request.stop,
+    .id = s_request.id,
+    .status = status }; /* 协议结果。 */
+  ESP_LOGI("target", "source=%u id=%lu status=%s", (unsigned)s_request.source,
+    (unsigned long)s_request.id, status);
+  if (xQueueSend(s_results[s_request.source], &result, 0) != pdTRUE)
   {
     /* 已预约的终态仍无法入队，属于控制链路异常，保留故障等待诊断。 */
     fault_report_set(REPORT_QUEUE_OVERFLOW, 0, true);
@@ -132,26 +140,49 @@ esp_err_t pressure_target_init(void)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  s_requests = xQueueCreate(4, sizeof(pressure_target_request_t));
-  s_results = xQueueCreate(16, sizeof(pressure_target_result_t));
-  s_slots = xSemaphoreCreateCounting(8, 8);
-  if (!s_requests || !s_results || !s_slots)
+  s_pending = xSemaphoreCreateCounting(4, 4);
+  if (!s_pending)
   {
-    if (s_requests)
-    {
-      vQueueDelete(s_requests);
-    }
-    if (s_results)
-    {
-      vQueueDelete(s_results);
-    }
-    if (s_slots)
-    {
-      vSemaphoreDelete(s_slots);
-    }
-    s_requests = s_results = NULL;
-    s_slots = NULL;
     return ESP_ERR_NO_MEM;
+  }
+  s_requests = xQueueCreate(4 + TARGET_SOURCES, sizeof(pressure_target_request_t));
+  if (!s_requests)
+  {
+    vSemaphoreDelete(s_pending);
+    s_pending = NULL;
+    return ESP_ERR_NO_MEM;
+  }
+  for (unsigned i = 0; i < TARGET_SOURCES; ++i)
+  {
+    s_results[i] = xQueueCreate(17, sizeof(pressure_target_result_t));
+    s_slots[i] = xSemaphoreCreateCounting(8, 8);
+    s_stop_slots[i] = xSemaphoreCreateCounting(1, 1);
+    if (!s_results[i] || !s_slots[i] || !s_stop_slots[i])
+    {
+      for (unsigned j = 0; j <= i; ++j)
+      {
+        if (s_stop_slots[j])
+        {
+          vSemaphoreDelete(s_stop_slots[j]);
+          s_stop_slots[j] = NULL;
+        }
+        if (s_results[j])
+        {
+          vQueueDelete(s_results[j]);
+          s_results[j] = NULL;
+        }
+        if (s_slots[j])
+        {
+          vSemaphoreDelete(s_slots[j]);
+          s_slots[j] = NULL;
+        }
+      }
+      vSemaphoreDelete(s_pending);
+      s_pending = NULL;
+      vQueueDelete(s_requests);
+      s_requests = NULL;
+      return ESP_ERR_NO_MEM;
+    }
   }
   return ESP_OK;
 }
@@ -191,7 +222,8 @@ esp_err_t pressure_target_bind_owner(void)
  */
 esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
 {
-  if (!request || !request->id || !request->mask || (request->mask & ~BOARD_ZONE_MASK))
+  if (!request || !request->id || (unsigned)request->source >= TARGET_SOURCES ||
+    (request->stop == (request->mask != 0)) || (request->mask & ~BOARD_ZONE_MASK))
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -211,13 +243,24 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  if (xSemaphoreTake(s_slots, 0) != pdTRUE)
+  SemaphoreHandle_t slot =
+    request->stop ? s_stop_slots[request->source] : s_slots[request->source]; /* 结果预约。 */
+  if (xSemaphoreTake(slot, 0) != pdTRUE)
   {
+    return ESP_ERR_NO_MEM;
+  }
+  if (!request->stop && xSemaphoreTake(s_pending, 0) != pdTRUE)
+  {
+    xSemaphoreGive(slot);
     return ESP_ERR_NO_MEM;
   }
   if (xQueueSend(s_requests, request, 0) != pdTRUE)
   {
-    xSemaphoreGive(s_slots);
+    if (!request->stop)
+    {
+      xSemaphoreGive(s_pending);
+    }
+    xSemaphoreGive(slot);
     return ESP_ERR_NO_MEM;
   }
   return ESP_OK;
@@ -231,13 +274,20 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
  */
 bool boot_fill_take_result(pressure_target_result_t *result)
 {
-  if (!result || !s_results || xQueueReceive(s_results, result, 0) != pdTRUE)
+  return target_take_result(TARGET_UART, result);
+}
+
+/** @brief 消费指定链路的结果，参数和容量约束见头文件。 */
+bool target_take_result(target_source_t source, pressure_target_result_t *result)
+{
+  if (!result || (unsigned)source >= TARGET_SOURCES || !s_results[source] ||
+    xQueueReceive(s_results[source], result, 0) != pdTRUE)
   {
     return false;
   }
   if (strcmp(result->status, "RUNNING") != 0)
   {
-    xSemaphoreGive(s_slots);
+    xSemaphoreGive(result->stop ? s_stop_slots[source] : s_slots[source]);
   }
   return true;
 }
@@ -270,6 +320,22 @@ bool pressure_target_poll(void)
   pressure_target_request_t request;  /* 本轮待接管命令。 */
   if (xQueueReceive(s_requests, &request, 0) == pdTRUE)
   {
+    if (request.stop)
+    {
+      esp_err_t err = stop_outputs(); /* 关断成功后才能确认停止，保留故障锁存。 */
+      if (s_active)
+      {
+        report(err == ESP_OK ? "PREEMPTED" : "OUTPUT_ERROR");
+        s_active = false;
+      }
+      s_taken = true;
+      s_request = request;
+      report(err == ESP_OK ? "DONE" : "OUTPUT_ERROR");
+      publish_state(err == ESP_OK ? 1 : -1);
+      s_next_us = now + 1000000;
+      return true;
+    }
+    xSemaphoreGive(s_pending);
     if (s_active)
     {
       finish("PREEMPTED", false);
@@ -346,12 +412,19 @@ bool pressure_target_poll(void)
     return true;
   }
   int32_t pressure = frame.channel[s_channel].pressure_pa; /* 当前滤波压力。 */
-  int32_t raw = frame.channel[s_channel].unfiltered_pa - frame.channel[s_channel].zero_offset_pa; /* 零点修正的原始压力。 */
+  int32_t raw = frame.channel[s_channel].unfiltered_pa -
+    frame.channel[s_channel].zero_offset_pa;                      /* 零点修正的原始压力。 */
   int32_t difference = s_request.target_pa[s_channel] - pressure; /* 静态目标差值。 */
   if (s_phase != TARGET_WAIT_SAMPLE)
   {
 #ifdef BOARD_USE_XS142
     uint16_t expected = s_inflate ? BOARD_INFLATE_MASK : BOARD_VENT_MASK; /* K2 或 K1 与 K2。 */
+#ifdef BOARD_SHARED_BOOT_TEST
+    if (s_inflate && s_phase == TARGET_DRIVING)
+    {
+      expected |= DRV_VALVE_GV02_MASK;
+    }
+#endif
 #else
     uint16_t common = s_inflate ?
       DRV_VALVE_GV01_MASK :
@@ -404,6 +477,13 @@ bool pressure_target_poll(void)
       s_next_us = now + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
       return true;
     }
+#ifdef BOARD_SHARED_BOOT_TEST
+    if (s_inflate && drv_valve_enable_fill_b(s_channel) != ESP_OK)
+    {
+      finish("OUTPUT_ERROR", false);
+      return true;
+    }
+#endif
     if (s_use_pump && drv_pump_run(s_max_run_ms) != ESP_OK)
     {
       finish("OUTPUT_ERROR", false);
@@ -467,6 +547,10 @@ void pressure_target_cancel_for_maintenance(void)
   }
   while (xQueueReceive(s_requests, &s_request, 0) == pdTRUE)
   {
+    if (!s_request.stop)
+    {
+      xSemaphoreGive(s_pending);
+    }
     report("OUTPUT_ERROR");
   }
   s_taken = true;

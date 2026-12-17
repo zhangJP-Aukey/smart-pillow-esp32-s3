@@ -4,6 +4,7 @@
  * @author zhang
  * @date 2026-12-08
  */
+#include "command_executor.h"
 #include "mqtt_service.h"
 #include "ota_service.h"
 #include "pressure_status.h"
@@ -75,9 +76,9 @@ static atomic_bool wifi_reconnect_allowed; /* wifi_reconnect_allowed：WiFi reco
 static bool wifi_driver_started;           /* Network worker owns start/stop calls. */
 static atomic_uint session;                /* session：会话。 */
 static unsigned long tx_count, tx_enqueued, tx_failed,
-  tx_skipped; /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
-                失败标志；tx_skipped：发送 skipped。 */
-static bool reporting = true;                                   /* reporting：报告。 */
+  tx_skipped;                 /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
+                                失败标志；tx_skipped：发送 skipped。 */
+static bool reporting = true; /* reporting：报告。 */
 static uint16_t report_ms = 10000;                              /* report_ms：报告 毫秒。 */
 static int64_t next_report;                                     /* next_report：下次 报告。 */
 static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED; /* report_lock：报告 锁。 */
@@ -302,6 +303,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   switch (id)
   {
   case MQTT_EVENT_CONNECTED:
+    atomic_fetch_add(&session, 1);
     atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
     xEventGroupSetBits(events, MQTT_UP);
     atomic_store(&sub_id, esp_mqtt_client_subscribe(e->client, down_topic, 1));
@@ -715,6 +717,101 @@ static bool is_query(uint8_t cmd)
 }
 
 /**
+ * @brief 通过当前 MQTT 会话应答。
+ * @param[in] conn 连接句柄。
+ * @param[in] seq 请求序号。
+ * @param[in] cmd 命令字。
+ * @param[in] data 数据。
+ * @param[in] length 长度。
+ * @return 发布编号或错误码。
+ */
+static int mqtt_reply(uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t *data, size_t length)
+{
+  (void)conn;
+  if (send_frame(seq, cmd, data, length) < 0)
+  {
+    return -1;
+  }
+  return 0;
+}
+
+/**
+ * @brief 处理 MQTT 配网事务。
+ * @param[in] conn 连接句柄。
+ * @param[in] seq 请求序号。
+ * @param[in] command 已解析参数。
+ * @return 无。
+ */
+static void mqtt_network(uint16_t conn, uint8_t seq, const pillow_ble_command_t *command)
+{
+  (void)conn;
+  const uint8_t cmd = command->cmd; /* 配网命令。 */
+  if (!valid_network(&command->network))
+  {
+    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_INVALID_PARAMETER, NULL, 0);
+  }
+  else if (pillow_ota_is_busy() || xSemaphoreTake(config_slot, 0) != pdTRUE)
+  {
+    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+  }
+  else
+  {
+    job_t config = { .config = true, .from_mqtt = true, .seq = seq }; /* config：配置。 */
+    config.data.network = command->network;
+    reconfigure(&config);
+  }
+}
+
+/**
+ * @brief 更新 MQTT 上报周期。
+ * @param[in] command 已解析参数。
+ * @return 无。
+ */
+static void mqtt_report(const pillow_ble_command_t *command)
+{
+  portENTER_CRITICAL(&report_lock);
+  reporting = command->reporting.enabled;
+  report_ms = command->reporting.period_ms;
+  next_report = esp_timer_get_time() + (int64_t)report_ms * 1000;
+  portEXIT_CRITICAL(&report_lock);
+}
+
+/**
+ * @brief 校验并提交云端升级。
+ * @param[in] seq 请求序号。
+ * @param[in] data 数据。
+ * @param[in] length 长度。
+ * @return 无。
+ */
+static void mqtt_upgrade(uint8_t seq, const uint8_t *data, size_t length)
+{
+  uint8_t cmd = PILLOW_WIRE_CMD_OTA_START; /* 升级命令。 */
+#if PILLOW_CLOUD_OTA_ENABLED
+  pillow_ota_command_t ota; /* 复制请求，避免异步使用回调缓冲。 */
+  if (!pillow_protocol_mqtt_ota_decode(data, length, &ota))
+  {
+    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_INVALID_PARAMETER, NULL, 0);
+    return;
+  }
+  if ((xEventGroupGetBits(events) & BLE_PRIORITY) || xSemaphoreTake(config_slot, 0) != pdTRUE)
+  {
+    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+    return;
+  }
+  send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+  uint8_t code = pillow_ota_request_cloud(&ota); /* 持久化后才确认受理。 */
+  xSemaphoreGive(config_slot);
+  result(seq, cmd,
+    code == PILLOW_WIRE_RESULT_OK ? PILLOW_WIRE_STAGE_ACCEPTED : PILLOW_WIRE_STAGE_FAILED, code,
+    NULL, 0);
+#else
+  (void)data;
+  (void)length;
+  result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
+#endif
+}
+
+/**
  * @brief 校验 MQTT 下行帧和命令参数，执行通信优先仲裁，分发配置、查询及控制命令并发送结果。
  * @param[in] job 作业。
  * @return 无返回值。
@@ -738,28 +835,7 @@ static void process_frame(const job_t *job)
   pillow_ble_command_t command = { 0 }; /* 共用业务参数。 */
   if (cmd == PILLOW_WIRE_CMD_OTA_START)
   {
-#if PILLOW_CLOUD_OTA_ENABLED
-    pillow_ota_command_t ota; /* 复制请求，避免异步使用回调缓冲。 */
-    if (!pillow_protocol_mqtt_ota_decode(part.data, part.length, &ota))
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_INVALID_PARAMETER, NULL, 0);
-      return;
-    }
-    if ((xEventGroupGetBits(events) & BLE_PRIORITY) || xSemaphoreTake(config_slot, 0) != pdTRUE)
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
-      return;
-    }
-    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    uint8_t code = pillow_ota_request_cloud(&ota); /* 持久化后才确认受理。 */
-    xSemaphoreGive(config_slot);
-    result(seq, cmd,
-      code == PILLOW_WIRE_RESULT_OK ? PILLOW_WIRE_STAGE_ACCEPTED : PILLOW_WIRE_STAGE_FAILED, code,
-      NULL, 0);
-#else
-    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
-#endif
-    return;
+    command.cmd = cmd;
   }
   else if (!pillow_protocol_decode(cmd, part.data, part.length, &command))
   {
@@ -773,91 +849,22 @@ static void process_frame(const job_t *job)
     return;
   }
   ESP_LOGI(TAG, "RX cmd=%02X parse=ok", cmd);
-  if (!is_query(cmd) && cmd != PILLOW_WIRE_CMD_SET_REPORTING &&
+  if (cmd != PILLOW_WIRE_CMD_OTA_START && !is_query(cmd) && cmd != PILLOW_WIRE_CMD_SET_REPORTING &&
     (xEventGroupGetBits(events) & BLE_PRIORITY))
   {
     result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
     return;
   }
-  if (cmd == PILLOW_WIRE_CMD_SET_NETWORK)
-  {
-    if (!valid_network(&command.network))
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_INVALID_PARAMETER, NULL, 0);
-    }
-    else if (pillow_ota_is_busy() || xSemaphoreTake(config_slot, 0) != pdTRUE)
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
-    }
-    else
-    {
-      job_t config = { .config = true, .from_mqtt = true, .seq = seq }; /* config：配置。 */
-      config.data.network = command.network;
-      reconfigure(&config);
-    }
-    return;
-  }
-  if (cmd == PILLOW_WIRE_CMD_SET_REPORTING)
-  {
-    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    portENTER_CRITICAL(&report_lock);
-    reporting = command.reporting.enabled;
-    report_ms = command.reporting.period_ms;
-    next_report = esp_timer_get_time() + (int64_t)report_ms * 1000;
-    portEXIT_CRITICAL(&report_lock);
-    result(seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, NULL, 0);
-  }
-  else if (cmd == PILLOW_WIRE_CMD_QUERY_NETWORK)
-  {
-    uint8_t status[] = { atomic_load(&wifi_state), atomic_load(&mqtt_state) }; /* status：状态。 */
-    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    result(seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, status, sizeof(status));
-  }
-  else if (cmd == PILLOW_WIRE_CMD_QUERY_FAULTS)
-  {
-    uint8_t data[FAULT_REPORT_QUERY_BYTES];  /* 当前活动故障快照及结果前缀。 */
-    size_t bytes = fault_report_query(data); /* 大端故障码列表。 */
-    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    send_frame(seq, PILLOW_WIRE_CMD_RESULT, data, bytes);
-  }
-  else if (cmd == PILLOW_WIRE_CMD_QUERY_PRESSURE)
-  {
-    uint8_t status[PILLOW_STATUS_BYTES]; /* 查询返回当前实测值。 */
-    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    if (pillow_read_status(status))
-    {
-      send_frame(seq, PILLOW_WIRE_CMD_PRESSURE, status, sizeof(status));
-    }
-    else
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
-    }
-  }
-  else if (cmd == PILLOW_WIRE_CMD_QUERY_DEVICE)
-  {
-    /* Product identity strings must be explicitly supplied, not invented. */
-    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
-  }
-  else if (cmd == PILLOW_WIRE_CMD_QUERY_SETTINGS)
-  {
-    uint8_t type = command.query_type; /* type：类型。 */
-    if (type == PILLOW_WIRE_QUERY_ALL)
-    {
-      for (type = PILLOW_WIRE_QUERY_BASIC; type <= PILLOW_WIRE_QUERY_PRESSURE; ++type)
-      {
-        result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
-      }
-    }
-    else
-    {
-      result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
-    }
-  }
-  else
-  {
-    /* No actuator/storage/sleep business backend is active in this build. */
-    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
-  }
+  const cmd_link_t link = { .source = TARGET_MQTT,
+    .session = job->session,
+    .data = part.data,
+    .length = part.length,
+    .seq = seq,
+    .send = mqtt_reply,
+    .network = mqtt_network,
+    .report = mqtt_report,
+    .ota = mqtt_upgrade }; /* MQTT 回包路径。 */
+  pillow_command_execute(&link, &command);
 }
 
 /**
@@ -914,6 +921,13 @@ static void worker(void *arg)
         ESP_LOGW(TAG, "Stale/disconnected downlink discarded");
       }
     }
+    cmd_link_t route = { .source = TARGET_MQTT,
+      .session = atomic_load(&session) }; /* 只向原连接发送终态。 */
+    if (client && (xEventGroupGetBits(events) & MQTT_UP))
+    {
+      route.send = mqtt_reply;
+    }
+    command_poll_targets(&route);
     if (!client || !(xEventGroupGetBits(events) & MQTT_UP))
     {
       fault_stream = (fault_report_stream_t){ 0 };

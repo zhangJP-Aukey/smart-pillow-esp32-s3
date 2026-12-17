@@ -4,6 +4,7 @@
  * @author zhang
  * @date 2026-12-08
  */
+#include "command_executor.h"
 #include "ble_gatt.h"
 #include "ble_security.h"
 #include "mqtt_service.h"
@@ -38,6 +39,7 @@ static const ble_uuid128_t s_write_uuid =
 static const ble_uuid128_t s_security_uuid = BLE_UUID128_INIT(0x01, 0xc3, 0x41, 0x90, 0x7e, 0x2b,
   0xd5, 0xa6, 0x91, 0x4c, 0x2b, 0x8e, 0x01, 0x10, 0x3a, 0x7f); /* s_security_uuid：安全 uuid。 */
 #endif
+static uint32_t s_target_session;      /* 区分重复使用同一连接句柄的订阅。 */
 static uint16_t s_notify_value_handle; /* s_notify_value_handle：通知 数值 句柄。 */
 static uint16_t s_notify_conn_handle =
   BLE_HS_CONN_HANDLE_NONE;                   /* s_notify_conn_handle：通知 连接 句柄。 */
@@ -47,9 +49,9 @@ static fault_report_stream_t s_fault_stream; /* BLE独立变化游标，成功�
 
 enum
 {
-  BLE_REPORT_DEFAULT_MS = 10000,                           /* 默认上报周期。 */
-  BLE_POLL_MS = 200,                                       /* 故障和配网结果检查周期。 */
-  BLE_REASSEMBLY_TIMEOUT_US = 3000000,                     /* 首片起算的重组期限。 */
+  BLE_REPORT_DEFAULT_MS = 10000,       /* 默认上报周期。 */
+  BLE_POLL_MS = 200,                   /* 故障和配网结果检查周期。 */
+  BLE_REASSEMBLY_TIMEOUT_US = 3000000, /* 首片起算的重组期限。 */
 };
 
 static uint8_t s_physical_frame[PILLOW_BLE_V2_FRAME_MAX]; /* GATT 物理帧。 */
@@ -115,6 +117,7 @@ void pillow_ble_gatt_on_subscribe(uint16_t conn_handle, uint16_t attr_handle, bo
   {
     if (s_notify_conn_handle != conn_handle)
     {
+      ++s_target_session;
       s_fault_stream = (fault_report_stream_t){ 0 };
       s_next_report_us = esp_timer_get_time() + (int64_t)s_report_ms * 1000;
     }
@@ -289,8 +292,16 @@ static void report_faults(struct ble_npl_event *event)
   {
     reset_rx();
   }
+  cmd_link_t route = {
+    .source = TARGET_BLE, .session = s_target_session, .conn = s_notify_conn_handle
+  }; /* 仅当前安全订阅可接收。 */
   if (s_notify_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
     pillow_ble_security_can_transfer(s_notify_conn_handle))
+  {
+    route.send = send_frame;
+  }
+  command_poll_targets(&route);
+  if (route.send)
   {
     report_status(s_notify_conn_handle, now);
     for (unsigned i = 0; i < 8; ++i)
@@ -366,7 +377,7 @@ static void log_command(const pillow_ble_command_t *command)
     ESP_LOGI(TAG, "CMD 0x06 airbag pressure targets (Pa; 0=skip channel)");
     for (unsigned i = 0; i < PILLOW_PRESSURE_CHANNEL_COUNT; ++i)
     {
-      ESP_LOGI(TAG, "  G%u=%u Pa%s", i + 1, (unsigned)command->pressure_pa[i],
+      ESP_LOGI(TAG, "G%u=%u Pa%s", i + 1, (unsigned)command->pressure_pa[i],
         command->pressure_pa[i] == 0 ? " (skip)" : "");
     }
     break;
@@ -403,10 +414,54 @@ static void log_command(const pillow_ble_command_t *command)
   default:
     break;
   }
-  if (command->cmd != PILLOW_WIRE_CMD_SET_NETWORK || !PILLOW_MQTT_ENABLED)
+}
+
+/**
+ * @brief 提交蓝牙配网事务。
+ * @param[in] conn 连接句柄。
+ * @param[in] seq 请求序号。
+ * @param[in] command 已解析参数。
+ * @return 无。
+ */
+static void ble_network(uint16_t conn, uint8_t seq, const pillow_ble_command_t *command)
+{
+  const uint8_t cmd = command->cmd; /* 配网命令。 */
+  if (s_config_seq)
   {
-    ESP_LOGI(TAG, "Diagnostic only: command not executed; receipt ACK only");
+    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+    return;
   }
+  uint32_t token = s_config_token % 0xFFFFFF + 1; /* 24 位任务编号，避开零值。 */
+  esp_err_t err = pillow_mqtt_configure(command, token, config_completed); /* 任务提交结果。 */
+  if (err != ESP_OK)
+  {
+    uint8_t code = PILLOW_WIRE_RESULT_BUSY; /* 配网工作槽不可用。 */
+    if (err == ESP_ERR_INVALID_ARG)
+    {
+      code = PILLOW_WIRE_RESULT_INVALID_PARAMETER;
+    }
+    else if (err == ESP_ERR_NOT_SUPPORTED)
+    {
+      code = PILLOW_WIRE_RESULT_UNSUPPORTED;
+    }
+    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, code, NULL, 0);
+    return;
+  }
+  s_config_token = token;
+  s_config_seq = seq;
+  send_frame(conn, seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+  send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK, NULL, 0);
+}
+
+/**
+ * @brief 更新蓝牙上报周期。
+ * @param[in] command 已解析参数。
+ * @return 无。
+ */
+static void ble_report(const pillow_ble_command_t *command)
+{
+  s_report_ms = command->reporting.period_ms;
+  s_next_report_us = esp_timer_get_time() + (int64_t)s_report_ms * 1000;
 }
 
 /**
@@ -417,7 +472,8 @@ static void log_command(const pillow_ble_command_t *command)
  * @param[in] data 请求数据。
  * @param[in] length 请求数据长度。
  */
-static void process_frame(uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t *data, size_t length)
+static void process_frame(
+  uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t *data, size_t length)
 {
   pillow_ble_command_t command = { 0 }; /* 共享的业务命令结构。 */
   if (!pillow_protocol_decode(cmd, data, length, &command))
@@ -432,108 +488,16 @@ static void process_frame(uint16_t conn, uint8_t seq, uint8_t cmd, const uint8_t
   }
 
   log_command(&command);
-  if (cmd == PILLOW_WIRE_CMD_SET_NETWORK)
-  {
-    if (s_config_seq)
-    {
-      (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
-      return;
-    }
-    uint32_t token = s_config_token % 0xFFFFFF + 1; /* 24 位任务编号，避开零值。 */
-    esp_err_t err = pillow_mqtt_configure(&command, token, config_completed); /* 任务提交结果。 */
-    if (err != ESP_OK)
-    {
-      uint8_t code = PILLOW_WIRE_RESULT_BUSY; /* 配网工作槽不可用。 */
-      if (err == ESP_ERR_INVALID_ARG)
-      {
-        code = PILLOW_WIRE_RESULT_INVALID_PARAMETER;
-      }
-      else if (err == ESP_ERR_NOT_SUPPORTED)
-      {
-        code = PILLOW_WIRE_RESULT_UNSUPPORTED;
-      }
-      (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, code, NULL, 0);
-      return;
-    }
-    s_config_token = token;
-    s_config_seq = seq;
-  }
-
-  (void)send_frame(conn, seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-  switch (cmd)
-  {
-  case PILLOW_WIRE_CMD_QUERY_PRESSURE:
-  {
-    uint8_t status[PILLOW_STATUS_BYTES]; /* 实测压力状态载荷。 */
-    if (pillow_read_status(status))
-    {
-      (void)send_frame(conn, seq, PILLOW_WIRE_CMD_PRESSURE, status, sizeof(status));
-    }
-    else
-    {
-      (void)send_result(
-        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
-    }
-    break;
-  }
-  case PILLOW_WIRE_CMD_SET_NETWORK:
-    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK, NULL, 0);
-    break;
-  case PILLOW_WIRE_CMD_SET_REPORTING:
-    s_report_ms = command.reporting.period_ms;
-    s_next_report_us = esp_timer_get_time() + (int64_t)s_report_ms * 1000;
-    (void)send_result(conn, seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, NULL, 0);
-    break;
-  case PILLOW_WIRE_CMD_QUERY_NETWORK:
-  {
-    uint8_t status[2]; /* Wi-Fi 和 MQTT 网络状态。 */
-    pillow_mqtt_get_network_status(status);
-    (void)send_result(
-      conn, seq, cmd, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK, status, sizeof(status));
-    break;
-  }
-  case PILLOW_WIRE_CMD_QUERY_FAULTS:
-  {
-    static uint8_t faults[FAULT_REPORT_QUERY_BYTES]; /* 主机任务持有的活动故障快照。 */
-    size_t bytes = fault_report_query(faults);       /* 实际载荷长度。 */
-    if (bytes <= PILLOW_BLE_V2_DATA_MAX)
-    {
-      (void)send_frame(conn, seq, PILLOW_WIRE_CMD_RESULT, faults, bytes);
-    }
-    else
-    {
-      (void)send_result(
-        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_STORAGE, NULL, 0);
-    }
-    break;
-  }
-  case PILLOW_WIRE_CMD_QUERY_SETTINGS:
-  {
-    uint8_t type = command.query_type; /* 查询失败时也需回填的设置类型。 */
-    if (type == PILLOW_WIRE_QUERY_ALL)
-    {
-      for (type = PILLOW_WIRE_QUERY_BASIC; type <= PILLOW_WIRE_QUERY_PRESSURE; ++type)
-      {
-        (void)send_result(
-          conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
-      }
-    }
-    else
-    {
-      (void)send_result(
-        conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, &type, 1);
-    }
-    break;
-  }
-  case PILLOW_WIRE_CMD_QUERY_DEVICE:
-    (void)send_result(
-      conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_NOT_READY, NULL, 0);
-    break;
-  default:
-    (void)send_result(
-      conn, seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
-    break;
-  }
+  const cmd_link_t link = { .source = TARGET_BLE,
+    .session = s_target_session,
+    .data = data,
+    .length = length,
+    .conn = conn,
+    .seq = seq,
+    .send = send_frame,
+    .network = ble_network,
+    .report = ble_report }; /* 蓝牙回包路径。 */
+  pillow_command_execute(&link, &command);
 }
 
 /**
@@ -614,7 +578,8 @@ static int receive_write(uint16_t conn_handle, uint16_t attr_handle, const struc
  * @return 返回 int 类型的计算或查询结果，具体取值见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
-static int characteristic_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+static int characteristic_access(
+  uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
   (void)arg;
 #if PILLOW_BLE_SECURITY_ENABLED

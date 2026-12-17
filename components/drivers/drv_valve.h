@@ -46,6 +46,13 @@ typedef enum
  * @note 只由Core1所有者调用，换路前必须停泵。
  */
 esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route);
+/**
+ * @brief 保持测压支路不变，启泵前打开充气 B 阀。
+ * @param[in] channel 已接通的气囊编号，从零开始。
+ * @return ESP_OK 表示命令写入成功，其他值表示禁止启泵。
+ * @note 仅限共享主路的阀所有者调用。
+ */
+esp_err_t drv_valve_enable_fill_b(uint8_t channel);
 
 typedef struct
 {

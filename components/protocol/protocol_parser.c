@@ -135,8 +135,7 @@ static bool read_string(
  * @return true 表示条件成立或操作成功；false 表示不成立或失败。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-bool pillow_protocol_decode(
-  uint8_t cmd, const uint8_t *data, size_t length, pillow_ble_command_t *out)
+bool pillow_protocol_decode(uint8_t cmd, const uint8_t *data, size_t length, pillow_ble_command_t *out)
 {
   out->cmd = cmd;
   switch (cmd)
@@ -254,8 +253,7 @@ bool pillow_protocol_decode(
  * @return 帧长度，失败返回零。
  * @note BLE及MQTT使用完全一致的帧布局和CRC。
  */
-size_t pillow_protocol_encode(
-  uint8_t cmd, const uint8_t *data, size_t length, uint8_t *frame, size_t capacity)
+size_t pillow_protocol_encode(uint8_t cmd, const uint8_t *data, size_t length, uint8_t *frame, size_t capacity)
 {
   if (!frame || (length && !data) ||
     length > PILLOW_WIRE_FRAME_MAX_BYTES - PILLOW_WIRE_FRAME_OVERHEAD ||
@@ -287,8 +285,7 @@ size_t pillow_protocol_encode(
  * @param[in] capacity 输出容量。
  * @return 帧长，参数无效时为零。
  */
-size_t pillow_protocol_ble_v2_encode(
-  const pillow_ble_v2_frame_t *part, uint8_t *frame, size_t capacity)
+size_t pillow_protocol_ble_v2_encode(const pillow_ble_v2_frame_t *part, uint8_t *frame, size_t capacity)
 {
   if (!part || !frame || part->length > PILLOW_BLE_V2_DATA_MAX ||
     capacity < PILLOW_BLE_V2_OVERHEAD + part->length || (part->length && !part->data) ||

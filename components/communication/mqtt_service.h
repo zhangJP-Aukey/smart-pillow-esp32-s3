@@ -52,24 +52,3 @@ void pillow_mqtt_get_network_status(uint8_t status[2]);
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 void pillow_mqtt_set_ble_priority(bool ready);
-
-/* Pure parser shared by both transports; no NimBLE/task state. */
-/**
- * @brief 按命令码校验载荷长度和字段范围，将二进制载荷解析为结构化业务命令。
- * @param[in] cmd 命令。
- * @param[in] data 数据。
- * @param[in] length 长度。
- * @param[out] out 输出。
- * @return true 表示条件成立或操作成功；false 表示不成立或失败。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-bool pillow_protocol_decode(
-  uint8_t cmd, const uint8_t *data, size_t length, pillow_ble_command_t *out);
-/**
- * @brief 按协议规定的 CRC16 算法逐字节累计校验值，供通信帧生成和验证使用。
- * @param[in] data 数据。
- * @param[in] length 长度。
- * @return 返回 uint16_t 类型的计算或查询结果，具体取值见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-uint16_t pillow_protocol_crc16(const uint8_t *data, size_t length);

@@ -12,12 +12,24 @@
 #ifdef BOARD_USE_XS142
 /* 未验证：按现有正压气路配置，待核对完整后缀及实板。 */
 #define BOARD_PRESSURE_ADDRESS 0x6D
-/* 单路试装板，U3 接 CH0，K1 泄气，K2 连接 G1。阀动作未实测。 */
+/* 主路仅一颗 U3 接 CH0，采集数量独立于气囊数。 */
 #define BOARD_ZONE_COUNT 1
 /* 临时 G1 充放气测试，注释下一行恢复单次充气。 */
-//#define PILLOW_G1_CYCLE_TEST
-#define BOARD_INFLATE_MASK (1U << 1)
-#define BOARD_VENT_MASK ((1U << 0) | BOARD_INFLATE_MASK)
+// #define PILLOW_G1_CYCLE_TEST
+
+/* 用户确认的接线，未实测。ZV01 公共泄气，ZV02～08 和 VENT 依次对应 G1～G8。 */
+#ifndef PILLOW_G1_CYCLE_TEST
+#define BOARD_SHARED_BOOT_TEST
+#endif
+#define BOARD_BAG_COUNT 8
+#define BOARD_BAG_MASK(i) (1U << ((i) == 7 ? 10 : (i) + 1))
+#define BOARD_RELEASE_MASK (1U << 0)
+#define BOARD_FILL_B_INDEX 9U /* 未实测，阀表第 9 号索引为 GV02。 */
+#define BOARD_TEST_FILL_PA 5000
+#define BOARD_TEST_VENT_PA 500
+#define BOARD_TEST_HOLD_MS 10000
+#define BOARD_INFLATE_MASK BOARD_BAG_MASK(0)
+#define BOARD_VENT_MASK (BOARD_RELEASE_MASK | BOARD_INFLATE_MASK)
 /* 未实板验证：按驱动阀表索引置位，抽气时只打开 ZV02、GV01 和 GV02。 */
 #define BOARD_EXTRACT_MASK (BOARD_INFLATE_MASK | (1U << 8) | (1U << 9))
 #define BOARD_XS_FULLSCALE_PA 32768 /* V1.1 第 5 页，2^14 < 20000 < 2^15。 */

@@ -246,8 +246,8 @@ static void command(char *line)
   {
     ESP_LOGI(
       TAG, "RX %s: id=%lu fields=%u (CRC OK)", fields[1], (unsigned long)id, (unsigned)count);
-    pressure_target_request_t request = { .id = id }; /* request：请求。 */
-    uint32_t channel, value;                          /* channel：通道；value：数值。 */
+    pressure_target_request_t request = { .source = TARGET_UART, .id = id }; /* 上位机调压请求。 */
+    uint32_t channel, value; /* channel：通道；value：数值。 */
     if (!strcmp(fields[1], "TARGET"))
     {
       if (count != 5 || !number(fields[3], 1, PILLOW_PRESSURE_CHANNEL_COUNT, &channel) ||

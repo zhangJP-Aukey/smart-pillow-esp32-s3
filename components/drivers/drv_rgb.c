@@ -8,8 +8,6 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include "device_state.h"
-#include "fault_report.h"
-#include "fault_manager.h"
 #include "esp_log.h"
 #include "driver/rmt_tx.h"
 #include "driver/rmt_encoder.h"
@@ -51,7 +49,7 @@ static esp_err_t send_color(uint32_t color)
   return rmt_tx_wait_all_done(s_channel, -1);
 }
 
-/** @brief 初始化灭灯；约束与返回值见drv_rgb.h。 */
+/** @brief 初始化亮白灯；约束与返回值见drv_rgb.h。 */
 esp_err_t drv_rgb_init(void)
 {
   if (s_ready)
@@ -85,10 +83,11 @@ esp_err_t drv_rgb_init(void)
     s_channel = NULL;
     return err;
   }
-  esp_err_t result = send_color(0); /* 启动先明确发送灭灯帧。 */
+  const uint32_t white = BOARD_RGB_BRIGHTNESS * 0x010101U; /* 红绿蓝等亮度。 */
+  esp_err_t result = send_color(white); /* 上电首帧显示白色。 */
   if (result == ESP_OK)
   {
-    s_color = 0;
+    s_color = white;
     s_ready = true;
   }
   else
@@ -125,18 +124,16 @@ void drv_rgb_poll(void)
   {
     return;
   }
-  uint32_t color = 0; /* 无任何状态时灭灯。 */
-  if (fault_report_any_active() || fault_manager_get() != 0)
+  static bool connected_once; /* 本次上电后是否已检测到蓝牙连接。 */
+  uint32_t color = 0; /* 蓝牙断开后灭灯。 */
+  if (snapshot.ble_connected)
   {
-    color = BOARD_RGB_BRIGHTNESS << 16;
-  }
-  else if (atomic_load(&s_wifi))
-  {
-    color = BOARD_RGB_BRIGHTNESS << 8;
-  }
-  else if (snapshot.ble_connected)
-  {
+    connected_once = true;
     color = BOARD_RGB_BRIGHTNESS;
+  }
+  else if (!connected_once)
+  {
+    return; /* 首次连接前保持上电白灯。 */
   }
   if (color != s_color)
   {
