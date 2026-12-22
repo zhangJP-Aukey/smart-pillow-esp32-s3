@@ -7,6 +7,16 @@
 #pragma once
 #include "protocol_parser.h"
 #include "pressure_target.h"
+#include "pillow_protocol_defs.h"
+
+#define PILLOW_STATUS_BYTES (1 + 2 * PILLOW_PRESSURE_CHANNEL_COUNT) /* 姿态和八路压力。 */
+
+/**
+ * @brief 读取当前实测压力并编码固定长度状态。
+ * @param[out] data 状态数据。
+ * @return 所有已装通道可编码时返回 true。
+ */
+bool pillow_read_status(uint8_t data[PILLOW_STATUS_BYTES]);
 
 typedef struct
 {

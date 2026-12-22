@@ -7,6 +7,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "bag_pressure.h"
 #include <stdbool.h>
 #include <stdint.h>
 

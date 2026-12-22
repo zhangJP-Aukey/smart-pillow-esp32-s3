@@ -9,7 +9,6 @@
 #include "ble_security.h"
 #include "mqtt_service.h"
 #include "fault_report.h"
-#include "pressure_status.h"
 #include "sensor_service.h"
 #include <stdatomic.h>
 #include "nimble/nimble_port.h"
@@ -267,7 +266,8 @@ static void report_status(uint16_t conn, int64_t now)
       s_config_seq = 0;
     }
   }
-  if (s_report_ms && now >= s_next_report_us)
+  /* MQTT 就绪时只暂停周期压力通知，配网结果和主动查询仍沿原链路回复。 */
+  if (s_report_ms && now >= s_next_report_us && !pillow_mqtt_report_ready())
   {
     uint8_t data[PILLOW_STATUS_BYTES]; /* 周期状态载荷。 */
     s_next_report_us = now + (int64_t)s_report_ms * 1000;

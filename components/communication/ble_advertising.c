@@ -4,7 +4,7 @@
  * @author zhang
  * @date 2026-12-08
  */
-#include "ble_advertising.h"
+#include "ble_profile.h"
 #include "ota_service.h"
 #include "ble_gatt.h"
 #include "ble_security.h"

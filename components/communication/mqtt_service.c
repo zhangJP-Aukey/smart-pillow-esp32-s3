@@ -7,7 +7,6 @@
 #include "command_executor.h"
 #include "mqtt_service.h"
 #include "ota_service.h"
-#include "pressure_status.h"
 #include "drv_rgb.h"
 #include "task_manager.h"
 #include "fault_report.h"
@@ -16,6 +15,7 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_check.h"
 #include "esp_mac.h"
 #include "esp_event.h"
@@ -284,6 +284,20 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 
 /**
+ * @brief 记录 TLS 可用的内部堆及外部堆，单位为字节。
+ * @param[in] stage 当前连接阶段。
+ */
+static void log_mqtt_heap(const char *stage)
+{
+  const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT; /* 与 TLS 分配条件一致。 */
+  const uint32_t external = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT; /* 可按字节访问的外部堆。 */
+  ESP_LOGI(TAG, "heap %s internal_free=%zu largest=%zu min=%zu psram_free=%zu largest=%zu",
+    stage, heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal),
+    heap_caps_get_minimum_free_size(internal), heap_caps_get_free_size(external),
+    heap_caps_get_largest_free_block(external));
+}
+
+/**
  * @brief 处理 MQTT 连接、断开、发布确认及下行数据事件，维护会话并将命令交给工作队列。
  * @param[in,out] arg 参数。
  * @param[in] base base。
@@ -302,7 +316,11 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
   static bool receiving;            /* receiving：receiving。 */
   switch (id)
   {
+  case MQTT_EVENT_BEFORE_CONNECT:
+    log_mqtt_heap("before_connect");
+    break;
   case MQTT_EVENT_CONNECTED:
+    log_mqtt_heap("connected");
     atomic_fetch_add(&session, 1);
     atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
     xEventGroupSetBits(events, MQTT_UP);
@@ -334,6 +352,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     xEventGroupSetBits(events, PUB_ACK);
     break;
   case MQTT_EVENT_ERROR:
+    log_mqtt_heap("error");
     atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_FAILED);
     ESP_LOGW(TAG, "MQTT connection/transport error");
     break;
@@ -442,8 +461,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 static esp_err_t store_network(network_t *network, bool write)
 {
   nvs_handle_t nvs; /* nvs：nvs。 */
-  esp_err_t err =
-    nvs_open("pillow_mqtt", write ? NVS_READWRITE : NVS_READONLY, &nvs); /* err：错误码。 */
+  esp_err_t err = nvs_open("pillow_mqtt", write ? NVS_READWRITE : NVS_READONLY, &nvs); /* err：错误码。 */
   if (err != ESP_OK)
   {
     if (err != ESP_ERR_NVS_NOT_FOUND)
@@ -636,8 +654,7 @@ static void reconfigure(const job_t *job)
   /* 测试期间禁止外部配网抢占指定路由器，也不进入NVS保存分支。 */
   if (job->from_mqtt)
   {
-    result(
-      seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
+    result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
   }
   xSemaphoreGive(config_slot);
   return;
@@ -647,8 +664,7 @@ static void reconfigure(const job_t *job)
   {
     uint8_t cmd = PILLOW_WIRE_CMD_SET_NETWORK; /* cmd：命令。 */
     send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-    if (!wait_published(result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_ACCEPTED,
-          PILLOW_WIRE_RESULT_OK, NULL, 0)))
+    if (!wait_published(result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_ACCEPTED,PILLOW_WIRE_RESULT_OK, NULL, 0)))
     {
       result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_TIMEOUT,
         NULL, 0);
@@ -669,8 +685,7 @@ static void reconfigure(const job_t *job)
     ESP_LOGI(TAG, "New Wi-Fi/MQTT configuration verified and saved");
     if (job->from_mqtt)
     {
-      result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK,
-        NULL, 0);
+      result(seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_COMPLETE, PILLOW_WIRE_RESULT_OK,NULL, 0);
     }
   }
   else
@@ -939,11 +954,11 @@ static void worker(void *arg)
       fault_stream = (fault_report_stream_t){ 0 };
       fault_session = current_session;
     }
-    if (!(xEventGroupGetBits(events) & SUB_OK))
+    if (!pillow_mqtt_report_ready())
     {
       continue;
     }
-    if (!(xEventGroupGetBits(events) & BLE_PRIORITY))
+    /* 周期压力优先走 MQTT，蓝牙优先标志仍用于下行指令仲裁。 */
     {
       int64_t now = esp_timer_get_time(); /* 单调时钟，单位微秒。 */
       portENTER_CRITICAL(&report_lock);
@@ -1017,17 +1032,14 @@ esp_err_t pillow_mqtt_init(void)
   ESP_RETURN_ON_ERROR(esp_wifi_init(&init), TAG, "Wi-Fi init");
   ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi RAM config");
   ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Wi-Fi mode");
-  ESP_RETURN_ON_ERROR(
-    esp_wifi_set_country_code(PILLOW_WIFI_COUNTRY_CODE, false), TAG, "Wi-Fi country");
-  ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL),
-    TAG, "Wi-Fi events");
-  ESP_RETURN_ON_ERROR(
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP events");
+  ESP_RETURN_ON_ERROR(esp_wifi_set_country_code(PILLOW_WIFI_COUNTRY_CODE, false), TAG, "Wi-Fi country");
+  ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL), TAG, "Wi-Fi events");
+  ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP events");
+
   uint8_t mac[6]; /* mac：mac。 */
   /* Use the same Bluetooth interface MAC as the BLE advertising identity. */
   ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_BT), TAG, "Bluetooth MAC");
-  snprintf(device_id, sizeof(device_id), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
-    mac[4], mac[5]);
+  snprintf(device_id, sizeof(device_id), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],mac[4], mac[5]);
   snprintf(client_id, sizeof(client_id), "pillow_%s", device_id);
   snprintf(down_topic, sizeof(down_topic), "pillow/down/%s", device_id);
   snprintf(up_topic, sizeof(up_topic), "pillow/up/%s", device_id);
@@ -1112,7 +1124,20 @@ void pillow_mqtt_get_network_status(uint8_t status[2])
   status[0] = atomic_load(&wifi_state);
   status[1] = atomic_load(&mqtt_state);
 }
+
+/** @brief 同一次读取连接和订阅标志，断线后允许蓝牙接手。 */
+bool pillow_mqtt_report_ready(void)
+{
+  const EventBits_t required = MQTT_UP | SUB_OK; /* 已连接且订阅就绪。 */
+  return events && (xEventGroupGetBits(events) & required) == required;
+}
 #else
+/** @brief 未编入 MQTT 时由蓝牙承担周期上报。 */
+bool pillow_mqtt_report_ready(void)
+{
+  return false;
+}
+
 /**
  * @brief MQTT 编译禁用时直接返回成功，不创建网络资源或工作任务。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
@@ -1131,8 +1156,7 @@ esp_err_t pillow_mqtt_init(void)
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t pillow_mqtt_configure(
-  const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done)
+esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done)
 {
   (void)command;
   (void)token;

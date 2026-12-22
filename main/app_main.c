@@ -10,7 +10,7 @@
 #include "device_state.h"
 #include "task_manager.h"
 #include "pillow_services.h"
-#include "ble_advertising.h"
+#include "ble_profile.h"
 #include "ota_service.h"
 #include "mqtt_service.h"
 #include "pillow_version.h"

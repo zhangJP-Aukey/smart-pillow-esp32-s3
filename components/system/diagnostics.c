@@ -61,7 +61,6 @@ void diagnostics_boot(void)
  */
 void diagnostics_report(void)
 {
-#if 1
   pillow_device_snapshot_t snapshot; /* snapshot：快照。 */
   if (device_state_snapshot(&snapshot))
   {
@@ -98,5 +97,4 @@ void diagnostics_report(void)
         (unsigned long)info.iterations);
     }
   }
-#endif
 }

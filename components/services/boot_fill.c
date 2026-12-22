@@ -5,6 +5,13 @@
  * @date 2026-12-08
  */
 #include "boot_fill.h"
+#include "pillow_features.h"
+#ifdef PILLOW_ENABLE_ALGORITHM
+#include "imu_service.h"
+#include "posture_service.h"
+#include <math.h>
+#include <string.h>
+#endif
 #include "fault_report.h"
 #include "pressure_target.h"
 #include "drv_pump.h"
@@ -36,6 +43,9 @@ static esp_err_t s_maintenance_result = ESP_ERR_NOT_FINISHED; /* Owner acknowled
 static TaskHandle_t s_owner;                                  /* s_owner：所有者。 */
 static int64_t s_deadline_us, s_next_us,
   s_retry_us; /* s_deadline_us：截止时间 微秒；s_next_us：下次 微秒；s_retry_us：重试 微秒。 */
+#if defined(PILLOW_ENABLE_ALGORITHM) && defined(BOARD_SHARED_BOOT_TEST)
+static uint32_t s_power_settle_ms; /* 启动供电等待不计入有效充气脉冲。 */
+#endif
 static uint32_t s_run_limit_ms; /* s_run_limit_ms：运行 限制 毫秒。 */
 static bool s_pump_ready,
   s_valves_ready; /* s_pump_ready：泵 就绪标志；s_valves_ready：valves 就绪标志。 */
@@ -151,6 +161,9 @@ static void fail(esp_err_t err, const char *reason)
     }
     fault_report_set(REPORT_ACTION_TIMEOUT, channel, true);
   }
+#if defined(PILLOW_ENABLE_ALGORITHM) && defined(BOARD_SHARED_BOOT_TEST)
+  posture_adjust_abort();
+#endif
   s_status.state = BOOT_FILL_FAULT;
   s_status.error = err;
   (void)stop_outputs();
@@ -267,6 +280,9 @@ esp_err_t boot_fill_init(void)
     return err;
   }
   s_run_limit_ms = config.max_run_ms;
+#if defined(PILLOW_ENABLE_ALGORITHM) && defined(BOARD_SHARED_BOOT_TEST)
+  s_power_settle_ms = config.power_settle_ms;
+#endif
   if (config.allow_unverified_test)
   {
     ESP_LOGW("boot_fill",
@@ -302,8 +318,8 @@ esp_err_t boot_fill_init(void)
   s_deadline_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS * 1000;
   publish();
 #ifdef BOARD_SHARED_BOOT_TEST
-  ESP_LOGI("boot_fill", "XS142 bags=%d fill=%dPa hold=%dms vent=%dPa", BOARD_BAG_COUNT,
-    BOARD_TEST_FILL_PA, BOARD_TEST_HOLD_MS, BOARD_TEST_VENT_PA);
+  ESP_LOGI("boot_fill", "XS142 startup offset=%dPa settle=%dms; then continuous scan",
+    BOARD_BOOT_OFFSET_PA, BOARD_BAG_SETTLE_MS);
 #elif defined(PILLOW_G1_CYCLE_TEST)
   ESP_LOGI("boot_fill", "G1 cycle 5000/1000/5000/500Pa, OFF 10s");
 #else
@@ -367,7 +383,7 @@ static void cycle_poll(const drv_pump_status_t *pump)
     {
       return;
     }
-    err = drv_valve_select_route(0, routes[step]);
+    err = drv_valve_select_route\(0, routes[step]);
     if (err != ESP_OK)
     {
       fail(err, "cycle route unavailable");
@@ -396,7 +412,7 @@ static void cycle_poll(const drv_pump_status_t *pump)
     fail(ESP_ERR_INVALID_STATE, "cycle valve mismatch");
     return;
   }
-  if (sample->acquired_us < s_next_us)
+  if (now < s_next_us || sample->acquired_us < s_next_us)
   {
     return;
   }
@@ -444,36 +460,284 @@ static void cycle_poll(const drv_pump_status_t *pump)
 
 #ifdef BOARD_SHARED_BOOT_TEST
 _Static_assert(BOARD_BAG_COUNT == 8, "Eight bag test log layout");
-static bool s_venting;   /* 先按顺序充气，再按相同顺序自然泄气。 */
-static uint8_t s_seen;   /* 已经取得有效数据的支路。 */
-static int64_t s_log_us; /* 下一次动态压力日志时刻。 */
+static bool s_scanning;                /* 充气结束后持续轮询。 */
+static pillow_pressure_frame_t s_bags; /* s_lock 保护的算法分时测压缓存。 */
+static const int32_t s_targets[BOARD_BAG_COUNT] = BOARD_BOOT_TARGETS_PA; /* 用户指定各路目标。 */
+static int64_t s_selected_us;    /* 选通命令成功返回的单调时间。 */
+static int64_t s_last_sample_us; /* 上次处理的转换触发时间，避免重复更新缓存。 */
+
+#ifdef PILLOW_ENABLE_ALGORITHM
+static posture_frame_t s_round; /* 仅由执行器任务写入的当前轮快照。 */
+static uint32_t s_round_mask;   /* 本轮取得稳定样本的气囊位图。 */
 
 /**
- * @brief 输出八路最近一次测量值，未接通测量的支路显示 NA。
- * @param[in] phase 当前阶段。
- * @return 无。
+ * @brief 在 G8 保持结束时提交整轮，缺路或三轴失效时丢弃本轮。
  */
-static void bag_log(const char *phase)
+static void finish_scan_round(void)
 {
-  char values[BOARD_BAG_COUNT][16]; /* 每路压力文本。 */
-  for (unsigned i = 0; i < BOARD_BAG_COUNT; ++i)
+  ++s_round.round;
+  qma6100_sample_t imu;               /* 轮末最新有效的三轴加速度。 */
+  const uint32_t mask = s_round_mask; /* 先清零，防止缺路时沿用上一轮。 */
+  s_round_mask = 0;
+  if (mask != (1U << BOARD_BAG_COUNT) - 1U || imu_service_get_sample(&imu) != ESP_OK ||
+    !imu.valid || imu.acquired_us < s_selected_us)
   {
-    if (s_seen & (1U << i))
+    ESP_LOGW("posture", "drop round=%lu mask=0x%lx or IMU stale", (unsigned long)s_round.round,
+      (unsigned long)mask);
+    return;
+  }
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    if (!isfinite(imu.acceleration_g[i]))
     {
-      snprintf(values[i], sizeof(values[i]), "%ld", (long)s_status.final_pa[i]);
+      return;
     }
-    else
+    s_round.accel_g[i] = imu.acceleration_g[i];
+  }
+  s_round.imu_us = imu.acquired_us;
+  s_round.end_us = esp_timer_get_time();
+  if (s_round.end_us - s_round.acquired_us[0] >= 2LL * BOARD_BAG_COUNT * BOARD_SCAN_DWELL_MS * 1000)
+  {
+    return;
+  }
+  posture_service_submit(&s_round);
+}
+#endif
+
+#ifdef PILLOW_ENABLE_ALGORITHM
+typedef enum
+{
+  AUTO_IDLE,    /* 正常轮询测压。 */
+  AUTO_SELECT,  /* 开始测量当前支路。 */
+  AUTO_MEASURE, /* 等待选通稳定或停机复测。 */
+  AUTO_FILL,    /* 充气脉冲。 */
+  AUTO_VENT     /* 泄气脉冲。 */
+} auto_phase_t;
+
+static auto_phase_t s_phase;             /* 仅由执行器任务推进。 */
+static posture_request_t s_auto;         /* 本次完整建议。 */
+static unsigned s_step;                  /* 算法优先序下标。 */
+static int32_t s_delta[BOARD_BAG_COUNT]; /* 已复测的各路增量。 */
+static int32_t s_before;                 /* 当前支路首次动作前的实测压力。 */
+static bool s_moved;                     /* 本路是否已经执行过动作。 */
+static int64_t s_pulse_end;              /* 本次脉冲最晚关断时间。 */
+
+/**
+ * @brief 检查整批目标和零基执行顺序，拒绝过期、重复或越界请求。
+ * @param[in] now 当前单调时钟，单位微秒。
+ * @return 整批均可执行时返回真。
+ */
+static bool auto_request_valid(int64_t now)
+{
+  unsigned seen = 0; /* 已检查的气囊位图。 */
+  if (s_auto.round != s_round.round || now < s_auto.end_us ||
+    now - s_auto.end_us >= (int64_t)BOARD_SCAN_DWELL_MS * BOARD_BAG_COUNT * 1000)
+  {
+    return false;
+  }
+  for (unsigned k = 0; k < BOARD_BAG_COUNT; ++k)
+  {
+    const unsigned i = s_auto.result.order[k]; /* 实际气囊编号。 */
+    if (i >= BOARD_BAG_COUNT || (seen & (1U << i)))
     {
-      snprintf(values[i], sizeof(values[i]), "NA");
+      return false;
+    }
+    seen |= 1U << i;
+    const int32_t target = s_auto.result.target_pa[i]; /* 绝对目标压力。 */
+    if (s_auto.result.adjust_pa[i] != 0 &&
+      (target < PILLOW_TARGET_MIN_PA || target > PILLOW_TARGET_MAX_PA))
+    {
+      return false;
     }
   }
-  ESP_LOGI("pressure", "%s G%u last(Pa) G1=%s G2=%s G3=%s G4=%s G5=%s G6=%s G7=%s G8=%s", phase,
-    (unsigned)s_status.channel + 1, values[0], values[1], values[2], values[3], values[4],
-    values[5], values[6], values[7]);
+  return true;
 }
 
 /**
- * @brief 逐路接通主路传感器，首次达到截止值即关断并切换支路。
+ * @brief 通过唯一泵阀所有者执行分时调压，停机稳定后再确认实测增量。
+ * @param[in] pump 已完成驱动轮询的泵状态。
+ * @return 已接管本轮控制时返回真。
+ */
+static bool auto_adjust_poll(const drv_pump_status_t *pump)
+{
+  if (s_phase == AUTO_IDLE)
+  {
+    if (!s_scanning || posture_request_get(&s_auto) != ESP_OK)
+    {
+      return false;
+    }
+    memset(s_delta, 0, sizeof(s_delta));
+    if (!auto_request_valid(esp_timer_get_time()))
+    {
+      ESP_LOGW("bag", "reject adjustment round=%lu", (unsigned long)s_auto.round);
+      posture_adjust_complete(s_delta);
+      return false;
+    }
+    if (stop_outputs() != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto isolation");
+      return true;
+    }
+    s_round_mask = 0;
+    portENTER_CRITICAL(&s_lock);
+    s_bags.valid_mask = 0;
+    portEXIT_CRITICAL(&s_lock);
+    s_step = 0;
+    s_phase = AUTO_SELECT;
+  }
+  if (s_phase == AUTO_SELECT)
+  {
+    while (s_step < BOARD_BAG_COUNT && !s_auto.result.adjust_pa[s_auto.result.order[s_step]])
+    {
+      ++s_step;
+    }
+    if (s_step == BOARD_BAG_COUNT)
+    {
+      posture_adjust_complete(s_delta);
+      ++s_round.air_epoch;
+      s_phase = AUTO_IDLE;
+      s_status.channel = 0;
+      s_status.state = BOOT_FILL_SELECT;
+      publish();
+      return true;
+    }
+    s_status.channel = s_auto.result.order[s_step];
+    if (pump->state != DRV_PUMP_STOPPED ||
+      drv_valve_select_route(s_status.channel, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto select");
+      return true;
+    }
+    s_moved = false;
+    s_phase = AUTO_MEASURE;
+    s_status.state = BOOT_FILL_VALVE_WAIT;
+    s_next_us = esp_timer_get_time() + (int64_t)BOARD_BAG_SETTLE_MS * 1000;
+    s_deadline_us = s_next_us + (int64_t)PILLOW_TARGET_TIMEOUT_MS * 1000;
+    publish();
+    return true;
+  }
+  const unsigned i = s_status.channel;   /* 当前唯一接通的支路。 */
+  drv_valve_status_t valve;              /* 驱动发布的命令状态。 */
+  uint16_t expected = BOARD_BAG_MASK(i); /* 测量时仅开支路。 */
+  if (s_phase == AUTO_FILL)
+  {
+    expected |= DRV_VALVE_GV02_MASK;
+  }
+  if (s_phase == AUTO_VENT)
+  {
+    expected |= BOARD_RELEASE_MASK;
+  }
+  /* 充气允许处于启动或运行状态。 */
+  const bool pumping = pump->state == DRV_PUMP_STARTING || pump->state == DRV_PUMP_RUNNING;
+  if (drv_valve_get_status(&valve) != ESP_OK || !valve.initialized || valve.faulted ||
+    valve.inhibited || valve.commanded_mask != expected || (s_phase == AUTO_FILL && !pumping) ||
+    (s_phase != AUTO_FILL && pump->state != DRV_PUMP_STOPPED))
+  {
+    fail(ESP_ERR_INVALID_STATE, "auto route or pump");
+    return true;
+  }
+  pillow_pressure_frame_t frame;                                   /* 八路共用主路 CH0。 */
+  const esp_err_t err = sensor_service_get_pressure_frame(&frame); /* 压力读取结果。 */
+  const int64_t now = esp_timer_get_time();                        /* 读取后的单调时钟。 */
+  if (now >= s_deadline_us)
+  {
+    fail(ESP_ERR_TIMEOUT, "auto timeout");
+    return true;
+  }
+  if (err != ESP_OK || !fresh(&frame, 0, now))
+  {
+    fail(ESP_ERR_INVALID_STATE, "auto stale pressure");
+    return true;
+  }
+  const pillow_pressure_sample_t *sample = &frame.channel[0];        /* 主路转换结果。 */
+  const int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 校零实测值。 */
+  const int32_t target = s_auto.result.target_pa[i];                 /* 算法给出的绝对压力。 */
+  if (pa < BOARD_PRESSURE_MIN_PA || pa > BOARD_PRESSURE_MAX_PA)
+  {
+    fail(ESP_ERR_INVALID_STATE, "auto invalid pressure");
+    return true;
+  }
+  if (s_phase != AUTO_MEASURE)
+  {
+    if (now < s_pulse_end &&
+      ((s_phase == AUTO_FILL && pa < target) || (s_phase == AUTO_VENT && pa > target)))
+    {
+      return true;
+    }
+    if (stop_outputs() != ESP_OK || drv_valve_select_route(i, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto stop");
+      return true;
+    }
+    s_phase = AUTO_MEASURE;
+    s_status.state = BOOT_FILL_VALVE_WAIT;
+    s_next_us = esp_timer_get_time() + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
+    publish();
+    return true;
+  }
+  if (sample->acquired_us < s_next_us)
+  {
+    return true;
+  }
+  const int32_t diff = target - pa; /* 停机稳定后的压力误差。 */
+  if (diff >= -PILLOW_TARGET_TOLERANCE_PA && diff <= PILLOW_TARGET_TOLERANCE_PA)
+  {
+    if (stop_outputs() != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto close");
+      return true;
+    }
+    if (s_moved)
+    {
+      s_delta[i] = pa - s_before;
+    }
+    s_status.final_pa[i] = pa;
+    ESP_LOGI("bag", "auto G%u target=%ld measured=%ld applied=%ld", i + 1, (long)target, (long)pa,
+      (long)s_delta[i]);
+    ++s_step;
+    s_phase = AUTO_SELECT;
+    return true;
+  }
+  if (!s_moved)
+  {
+    s_before = pa;
+    s_moved = true;
+  }
+  if (diff > 0)
+  {
+    if (drv_valve_enable_fill_b(i) != ESP_OK || drv_pump_run(s_run_limit_ms) != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto fill");
+      return true;
+    }
+    s_phase = AUTO_FILL;
+  }
+  else
+  {
+    if (drv_valve_select_route(i, DRV_VALVE_ROUTE_VENT) != ESP_OK)
+    {
+      fail(ESP_ERR_INVALID_STATE, "auto vent");
+      return true;
+    }
+    s_phase = AUTO_VENT;
+  }
+  const int32_t magnitude = diff > 0 ? diff : -diff; /* 压力误差绝对值。 */
+  const int pulse_ms = magnitude > PILLOW_TARGET_FINE_RANGE_PA ?
+    PILLOW_TARGET_COARSE_PULSE_MS :
+    PILLOW_TARGET_FINE_PULSE_MS; /* 沿用现有调压脉冲。 */
+  s_pulse_end = esp_timer_get_time() + (int64_t)pulse_ms * 1000;
+  if (s_phase == AUTO_FILL)
+  {
+    s_pulse_end += (int64_t)s_power_settle_ms * 1000;
+  }
+  s_status.state = BOOT_FILL_ACTIVE;
+  publish();
+  return true;
+}
+#endif
+
+/**
+ * @brief 顺序充气后循环切换气囊，按整轮发布八路稳定压力。
  * @param[in] pump 所有者轮询后的泵状态。
  * @return 无。
  * @note 仅由 Core1 执行，测量使用零点修正值，避免跨气囊滤波残留。
@@ -487,7 +751,7 @@ static void bag_poll(const drv_pump_status_t *pump)
     {
       return;
     }
-    /* 全关等待结束后推进支路，最后一路充完直接转入第一路泄气。 */
+    /* 全关等待结束后推进支路，最后一路充完转入持续测压。 */
     if (s_status.channel + 1 < BOARD_BAG_COUNT)
     {
       ++s_status.channel;
@@ -495,8 +759,27 @@ static void bag_poll(const drv_pump_status_t *pump)
     else
     {
       s_status.channel = 0;
-      s_venting = true;
+      s_scanning = true;
+#ifdef PILLOW_ENABLE_ALGORITHM
+      if (s_status.filled_mask)
+      {
+        ++s_round.air_epoch;
+      }
+#endif
     }
+    s_status.state = BOOT_FILL_SELECT;
+  }
+  /* 到期后在同一轮控制任务中换路，阀驱动先全关再选通下一路。 */
+  if (s_scanning && now - s_selected_us >= (int64_t)BOARD_SCAN_DWELL_MS * 1000 &&
+    s_status.state == BOOT_FILL_VALVE_WAIT)
+  {
+#ifdef PILLOW_ENABLE_ALGORITHM
+    if (s_status.channel + 1U == BOARD_BAG_COUNT)
+    {
+      finish_scan_round();
+    }
+#endif
+    s_status.channel = (s_status.channel + 1U) % BOARD_BAG_COUNT;
     s_status.state = BOOT_FILL_SELECT;
   }
   const unsigned i = s_status.channel;                       /* 当前支路。 */
@@ -529,11 +812,15 @@ static void bag_poll(const drv_pump_status_t *pump)
       fail(ESP_ERR_INVALID_STATE, "bag isolation");
       return;
     }
+    s_selected_us = esp_timer_get_time();
     s_status.state = BOOT_FILL_VALVE_WAIT;
-    s_next_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000;
+    s_next_us = s_selected_us + (int64_t)BOARD_BAG_SETTLE_MS * 1000;
     s_deadline_us = s_next_us + (int64_t)PILLOW_BOOT_FILL_TIMEOUT_MS * 1000;
-    ESP_LOGI("bag", "G%u SELECT measure only, pump=0 A=0 B=0 ZV01=0", i + 1);
-    s_log_us = 0;
+    /* 暂停轮询日志，保留启动充气诊断。 */
+    if (!s_scanning)
+    {
+      ESP_LOGI("bag", "G%u SELECT measure only, pump=0 A=0 B=0 ZV01=0", i + 1);
+    }
     publish();
     return;
   }
@@ -542,81 +829,98 @@ static void bag_poll(const drv_pump_status_t *pump)
     fail(ESP_ERR_TIMEOUT, "bag adjustment");
     return;
   }
-  const bool active = s_status.state == BOOT_FILL_ACTIVE; /* 正在充气或自然泄气。 */
+  const bool active = s_status.state == BOOT_FILL_ACTIVE; /* 当前是否正在充气。 */
   uint16_t expected = BOARD_BAG_MASK(i);                  /* 测压时只开支路。 */
-  if (active && s_venting)
-  {
-    expected |= BOARD_RELEASE_MASK;
-  }
-  else if (active)
+  if (active)
   {
     expected |= DRV_VALVE_GV02_MASK;
   }
   drv_valve_status_t valve; /* 驱动命令状态，不能证明机械动作。 */
   if (drv_valve_get_status(&valve) != ESP_OK || !valve.initialized || valve.faulted ||
     valve.inhibited || valve.commanded_mask != expected ||
-    (active && !s_venting && pump->state != DRV_PUMP_STARTING && pump->state != DRV_PUMP_RUNNING) ||
-    ((!active || s_venting) && pump->state != DRV_PUMP_STOPPED))
+    (active && pump->state != DRV_PUMP_STARTING && pump->state != DRV_PUMP_RUNNING) ||
+    (!active && pump->state != DRV_PUMP_STOPPED))
   {
     fail(ESP_ERR_INVALID_STATE, "bag route or pump fault");
     return;
   }
-  const pillow_pressure_sample_t *sample = &frame.channel[0]; /* 主路的唯一测点。 */
-  if (sample->acquired_us < s_next_us)
+  const pillow_pressure_sample_t *sample = &frame.channel[0];        /* 主路的唯一测点。 */
+  const int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 未滤波校零压力。 */
+  if (s_scanning)
+  {
+    /* 排除选通前的转换和重复样本，稳定等待结束后才更新算法缓存。 */
+    if (sample->acquired_us < s_selected_us || sample->acquired_us == s_last_sample_us)
+    {
+      return;
+    }
+    s_last_sample_us = sample->acquired_us;
+  }
+  if (now < s_next_us || sample->acquired_us < s_next_us)
   {
     return;
   }
-  int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 当前气囊的主路读数。 */
-  if (s_status.state == BOOT_FILL_VALVE_WAIT)
+  if (!s_scanning && s_status.state == BOOT_FILL_VALVE_WAIT)
   {
     s_status.initial_pa[i] = pa;
   }
   s_status.final_pa[i] = pa;
-  s_seen |= 1U << i;
-  bool reached = s_venting ? pa <= BOARD_TEST_VENT_PA : pa >= BOARD_TEST_FILL_PA; /* 单向截止。 */
-  /* 达到动态截止值后直接隔离，不重新接回原气囊补气或泄气。 */
-  if (reached)
+  if (s_scanning)
+  {
+    portENTER_CRITICAL(&s_lock);
+    s_bags.channel[i] = *sample;
+    s_bags.channel[i].logical_channel = i;
+    s_bags.channel[i].pressure_pa = pa;
+    s_bags.valid_mask |= 1U << i;
+    s_bags.published_us = esp_timer_get_time();
+    ++s_bags.sequence;
+    portEXIT_CRITICAL(&s_lock);
+#ifdef PILLOW_ENABLE_ALGORITHM
+    /* 本轮只采用该路最后一份稳定样本。 */
+    s_round.pa[i] = pa;
+    s_round.acquired_us[i] = sample->acquired_us;
+    s_round_mask &= ~(1U << i);
+    if (pa >= BOARD_PRESSURE_MIN_PA && pa <= BOARD_PRESSURE_MAX_PA)
+    {
+      s_round_mask |= 1U << i;
+    }
+#endif
+    publish();
+    return;
+  }
+  const bool skip = !active && pa >= s_targets[i]; /* 未充气时达到目标即跳过。 */
+  if (skip || (active && pa >= s_targets[i] + BOARD_BOOT_OFFSET_PA))
   {
     if (stop_outputs() != ESP_OK)
     {
       fail(ESP_ERR_INVALID_STATE, "bag shutdown");
       return;
     }
-    const int64_t off = esp_timer_get_time(); /* 每路泵阀关断后开始计时。 */
-    ESP_LOGI("bag", "G%u %s %s pressure=%ldPa ALL OFF", i + 1, s_venting ? "VENT" : "FILL",
-      active ? "STOP" : "SKIP", (long)pa);
-    bag_log(s_venting ? "vent complete" : "fill complete");
-    if (!s_venting)
+    if (skip)
     {
-      s_status.filled_mask |= 1U << i;
-    }
-    if (i + 1 < BOARD_BAG_COUNT || !s_venting)
-    {
-      s_status.state = BOOT_FILL_SETTLE;
-      s_next_us = off + (int64_t)BOARD_TEST_HOLD_MS * 1000;
-      ESP_LOGI("boot_fill", "all OFF, hold %dms", BOARD_TEST_HOLD_MS);
+      s_status.skipped_mask |= 1U << i;
     }
     else
     {
-      s_status.state = BOOT_FILL_DONE;
-      ESP_LOGI("boot_fill", "eight bags complete, pump and valves OFF");
+      s_status.filled_mask |= 1U << i;
     }
+    s_status.state = BOOT_FILL_SETTLE;
+    s_next_us = esp_timer_get_time();
+    if (i + 1U == BOARD_BAG_COUNT)
+    {
+      s_next_us += (int64_t)BOARD_SCAN_START_DELAY_MS * 1000;
+    }
+    ESP_LOGI("bag", "G%u %s pressure=%ldPa target=%ldPa cutoff=%ldPa", i + 1,
+      skip ? "SKIP" : "STOP", (long)pa, (long)s_targets[i],
+      (long)(s_targets[i] + BOARD_BOOT_OFFSET_PA));
     publish();
     return;
   }
   if (!active)
   {
-    if (s_venting)
+    err = drv_valve_enable_fill_b(i);
+    if (err == ESP_OK)
     {
-      err = drv_valve_select_route(i, DRV_VALVE_ROUTE_VENT);
-    }
-    else
-    {
-      err = drv_valve_enable_fill_b(i);
-      if (err == ESP_OK)
-      {
-        err = drv_pump_run(s_run_limit_ms);
-      }
+      err = drv_pump_run(s_run_limit_ms);
     }
     if (err != ESP_OK)
     {
@@ -625,15 +929,7 @@ static void bag_poll(const drv_pump_status_t *pump)
     }
     s_status.state = BOOT_FILL_ACTIVE;
     s_next_us = esp_timer_get_time();
-    ESP_LOGI("bag", "G%u %s START pressure=%ldPa target=%dPa cmd pump=%d A=0 B=%d ZV01=%d", i + 1,
-      s_venting ? "VENT" : "FILL", (long)pa, s_venting ? BOARD_TEST_VENT_PA : BOARD_TEST_FILL_PA,
-      !s_venting, !s_venting, s_venting);
     publish();
-  }
-  if (now >= s_log_us)
-  {
-    bag_log(s_venting ? "vent" : "fill");
-    s_log_us = now + 1000000;
   }
 }
 #endif
@@ -651,6 +947,9 @@ void boot_fill_poll(void)
   }
   if (boot_fill_maintenance_requested())
   {
+#if defined(PILLOW_ENABLE_ALGORITHM) && defined(BOARD_SHARED_BOOT_TEST)
+    posture_adjust_abort();
+#endif
     pressure_target_cancel_for_maintenance();
     esp_err_t result = stop_outputs(); /* Shutdown by the existing hardware owner. */
     drv_pump_status_t pump;            /* 泵驱动发布的停机状态。 */
@@ -677,6 +976,18 @@ void boot_fill_poll(void)
   int64_t now = esp_timer_get_time(); /* now：当前时间。 */
   if (pressure_target_poll())
   {
+#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef PILLOW_ENABLE_ALGORITHM
+    posture_adjust_abort();
+#endif
+    portENTER_CRITICAL(&s_lock);
+    s_bags.valid_mask = 0;
+#ifdef PILLOW_ENABLE_ALGORITHM
+    s_round_mask = 0;
+    ++s_round.air_epoch;
+#endif
+    portEXIT_CRITICAL(&s_lock);
+#endif
     return;
   }
   if (s_status.state == BOOT_FILL_INHIBITED || s_status.state == BOOT_FILL_DONE ||
@@ -697,9 +1008,9 @@ void boot_fill_poll(void)
   /* Existing pump owner must still poll during STARTING/RUNNING. A pump
    * fault wins over pressure-target completion; never silently clear it. */
   esp_err_t err = drv_pump_poll(); /* err：错误码。 */
-  drv_pump_status_t pump;          /* pump：泵。 */
-  (void)drv_pump_get_status(&pump);
-  if (err != ESP_OK || pump.state == DRV_PUMP_FAULT || pump.state == DRV_PUMP_INHIBITED)
+  drv_pump_status_t pump;          /* 本轮泵状态。 */
+  if (err != ESP_OK || drv_pump_get_status(&pump) != ESP_OK || pump.state == DRV_PUMP_FAULT ||
+    pump.state == DRV_PUMP_INHIBITED)
   {
     fail(ESP_ERR_INVALID_STATE, "pump monitoring fault");
     return;
@@ -710,6 +1021,12 @@ void boot_fill_poll(void)
     return;
   }
 #ifdef BOARD_SHARED_BOOT_TEST
+#ifdef PILLOW_ENABLE_ALGORITHM
+  if (auto_adjust_poll(&pump))
+  {
+    return;
+  }
+#endif
   bag_poll(&pump);
   return;
 #elif defined(PILLOW_G1_CYCLE_TEST)
@@ -948,6 +1265,10 @@ esp_err_t boot_fill_get_status(boot_fill_status_t *out)
  */
 bool boot_fill_allows_zero_calibration(void)
 {
+#ifdef BOARD_SHARED_BOOT_TEST
+  /* 主路持续切换带压气囊，不允许将其当作环境零点校准。 */
+  return false;
+#endif
   int target = pressure_target_sampling_state(); /* 已接管目标时以目标终态判定。 */
   if (target != -2)
   {
@@ -973,7 +1294,11 @@ int boot_fill_sampling_state(void)
   }
   boot_fill_status_t status; /* 启动流程快照。 */
   (void)boot_fill_get_status(&status);
-  if (status.state == BOOT_FILL_DONE)
+  if (status.state == BOOT_FILL_DONE
+#ifdef BOARD_SHARED_BOOT_TEST
+    || (status.state != BOOT_FILL_FAULT && (status.filled_mask | status.skipped_mask) == 0xff)
+#endif
+  )
   {
     return 1;
   }
@@ -982,4 +1307,48 @@ int boot_fill_sampling_state(void)
     return -1;
   }
   return 0;
+}
+
+/**
+ * @brief 复制八气囊分时测压缓存并逐路校验龄期。
+ * @param[out] out 输出压力帧。
+ * @param[in] max_age_ms 算法允许的最大龄期，必须大于零。
+ * @return ESP_OK 全部有效，ESP_ERR_NOT_FINISHED 不完整或失效，其他为错误码。
+ * @note 不操作阀门，八路时间不同；维护、故障或命令接管期间不用于算法决策。
+ */
+esp_err_t pillow_bag_pressures_get(pillow_pressure_frame_t *out, uint32_t max_age_ms)
+{
+  if (!out || !max_age_ms)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+#ifdef BOARD_SHARED_BOOT_TEST
+  boot_fill_status_t status; /* 同一时刻的启动状态。 */
+  bool maintenance;          /* 同一时刻的维护状态。 */
+  portENTER_CRITICAL(&s_lock);
+  *out = s_bags;
+  status = s_published;
+  maintenance = s_maintenance;
+  portEXIT_CRITICAL(&s_lock);
+  const int64_t now = esp_timer_get_time(); /* 当前单调时间。 */
+  for (unsigned i = 0; i < PILLOW_PRESSURE_COUNT; ++i)
+  {
+    pillow_pressure_sample_t *sample = &out->channel[i]; /* 本路压力和测量时间。 */
+    if (maintenance || status.state == BOOT_FILL_FAULT || !(out->valid_mask & (1U << i)) ||
+      sample->acquired_us <= 0 || sample->acquired_us > now ||
+      now - sample->acquired_us > (int64_t)max_age_ms * 1000)
+    {
+      out->valid_mask &= ~(1U << i);
+      sample->valid = false;
+      sample->error = PRESSURE_STALE;
+    }
+  }
+  if (out->valid_mask == 0xff)
+  {
+    return ESP_OK;
+  }
+  return ESP_ERR_NOT_FINISHED;
+#else
+  return ESP_ERR_NOT_SUPPORTED;
+#endif
 }

@@ -107,8 +107,7 @@ static bool valid_utf8(const char *bytes, size_t length)
  * @return true 表示条件成立或操作成功；false 表示不成立或失败。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
-static bool read_string(
-  const uint8_t **cursor, const uint8_t *end, char *out, size_t maximum, bool allow_empty)
+static bool read_string(const uint8_t **cursor, const uint8_t *end, char *out, size_t maximum, bool allow_empty)
 {
   if (*cursor == end)
   {
@@ -184,10 +183,8 @@ bool pillow_protocol_decode(uint8_t cmd, const uint8_t *data, size_t length, pil
     out->network.port = read_be16(cursor);
     cursor += 2;
     return out->network.port != 0 &&
-      read_string(
-        &cursor, end, out->network.mqtt_username, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
-      read_string(
-        &cursor, end, out->network.mqtt_password, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
+      read_string(&cursor, end, out->network.mqtt_username, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
+      read_string(&cursor, end, out->network.mqtt_password, PILLOW_WIRE_CREDENTIAL_MAX_BYTES, true) &&
       cursor == end;
   }
   case PILLOW_WIRE_CMD_SET_PRESSURE:

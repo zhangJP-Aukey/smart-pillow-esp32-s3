@@ -671,7 +671,7 @@ static esp_err_t verify_boot(void)
  * @param[in] arg 未使用。
  * @return 任务不返回。
  */
-static void worker(void *arg)
+static void ota_process(void *arg)
 {
   (void)arg;
   bool verified_boot = s_pending; /* 新镜像验收启动不重复上电测试。 */
@@ -803,8 +803,7 @@ esp_err_t pillow_ota_service_init(void)
   {
     return ESP_ERR_NO_MEM;
   }
-  esp_err_t err = task_manager_create(
-    PILLOW_TASK_OTA, worker, NULL); /* 通过任务管理器注册 Core0 OTA 工作任务。 */
+  esp_err_t err = task_manager_create(PILLOW_TASK_OTA, ota_process, NULL); /* 通过任务管理器注册 Core0 OTA 工作任务。 */
   if (err != ESP_OK)
   {
     vQueueDelete(s_queue);

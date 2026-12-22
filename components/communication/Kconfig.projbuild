@@ -28,7 +28,7 @@ config PILLOW_AUTO_CONTROL_ENABLED
 config PILLOW_SENSOR_PERIOD_MS
     int "Sensor service period (ms)"
     range 10 5000
-    default 100
+    default 50
 
 config PILLOW_SAFETY_PERIOD_MS
     int "Safety supervision period (ms)"

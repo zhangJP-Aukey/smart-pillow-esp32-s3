@@ -25,6 +25,12 @@
 #define BOARD_BAG_MASK(i) (1U << ((i) == 7 ? 10 : (i) + 1))
 #define BOARD_RELEASE_MASK (1U << 0)
 #define BOARD_FILL_B_INDEX 9U /* 未实测，阀表第 9 号索引为 GV02。 */
+/* 用户指定启动目标及偏移；100ms 气路稳定时间未实板验证。 */
+#define BOARD_BOOT_TARGETS_PA { 3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000 }
+#define BOARD_BOOT_OFFSET_PA 500
+#define BOARD_BAG_SETTLE_MS 100     /*切换阀门后等待气压稳定的时间.*/
+#define BOARD_SCAN_START_DELAY_MS 2000 /* 最后一路完成后泵阀全关等待时间。 */
+#define BOARD_SCAN_DWELL_MS 200 /* 每路测压保持时间，连续轮询待实板验证。 */
 #define BOARD_TEST_FILL_PA 5000
 #define BOARD_TEST_VENT_PA 500
 #define BOARD_TEST_HOLD_MS 10000

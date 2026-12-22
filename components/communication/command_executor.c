@@ -5,12 +5,46 @@
  * @date 2026-12-17
  */
 #include "command_executor.h"
+#include "pillow_user_basic.h"
 #include "fault_report.h"
 #include "mqtt_service.h"
-#include "pressure_status.h"
+#include "board_pressure.h"
+#include "sensor_service.h"
+#include "pillow_version.h"
+#include "esp_mac.h"
+#include <stdio.h>
+#include <string.h>
 #include "nvs.h"
 #include "esp_log.h"
 #include <sys/time.h>
+
+/**
+ * @brief 读取当前实测压力并编码固定长度状态。
+ * @param[out] data 状态数据。
+ * @return 所有已装通道可编码时返回 true。
+ */
+bool pillow_read_status(uint8_t data[PILLOW_STATUS_BYTES])
+{
+  pillow_pressure_frame_t snapshot; /* 已检查采样龄期的压力快照。 */
+  if (sensor_service_get_pressure_frame(&snapshot) != ESP_OK ||
+    (snapshot.valid_mask & BOARD_ZONE_MASK) != BOARD_ZONE_MASK)
+  {
+    return false;
+  }
+  memset(data, 0, PILLOW_STATUS_BYTES);
+  data[0] = 0x04; /* 姿态分类未就绪，编码为未知。 */
+  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  {
+    int32_t pa = snapshot.channel[i].pressure_pa; /* 实测压力，单位 Pa。 */
+    if (pa < 0 || pa > UINT16_MAX)
+    {
+      return false;
+    }
+    data[1 + 2 * i] = (uint8_t)(pa >> 8);
+    data[2 + 2 * i] = (uint8_t)pa;
+  }
+  return true;
+}
 
 /**
  * @brief 存取已校验的三字节用户参数。
@@ -51,6 +85,14 @@ static uint8_t settings_io(uint8_t type, const uint8_t *input, uint8_t *output)
     }
     nvs_close(handle);
   }
+  /* 首次查询或旧资料超出算法范围时，与识别服务使用相同的默认值。 */
+  if (!input && type == PILLOW_WIRE_QUERY_BASIC &&
+    (err == ESP_ERR_NVS_NOT_FOUND ||
+      (err == ESP_OK && (bytes != PILLOW_WIRE_BASIC_BYTES || !pillow_basic_valid(output)))))
+  {
+    pillow_basic_default(output);
+    return PILLOW_WIRE_RESULT_OK;
+  }
   if (!input && err == ESP_ERR_NVS_NOT_FOUND)
   {
     return PILLOW_WIRE_RESULT_NOT_READY;
@@ -73,7 +115,7 @@ static uint8_t settings_io(uint8_t type, const uint8_t *input, uint8_t *output)
  */
 static void finish(const cmd_link_t *ctx, uint8_t cmd, uint8_t code, const uint8_t *buf, size_t len)
 {
-  uint8_t payload[PILLOW_WIRE_RESULT_PREFIX_BYTES + 1 + PILLOW_WIRE_BASIC_BYTES] = { cmd,
+  uint8_t payload[PILLOW_WIRE_RESULT_PREFIX_BYTES + 4 * (1 + 32)] = { cmd,
     PILLOW_WIRE_STAGE_COMPLETE, code, 0 }; /* 同步应答。 */
   if (code != PILLOW_WIRE_RESULT_OK)
   {
@@ -192,7 +234,8 @@ void pillow_command_execute(const cmd_link_t *link, const pillow_ble_command_t *
   {
   case PILLOW_WIRE_CMD_SET_BASIC:
   case PILLOW_WIRE_CMD_SET_SLEEP:
-    if (length != PILLOW_WIRE_BASIC_BYTES || !data)
+    if (length != PILLOW_WIRE_BASIC_BYTES || !data ||
+      (cmd == PILLOW_WIRE_CMD_SET_BASIC && !pillow_basic_valid(data)))
     {
       code = PILLOW_WIRE_RESULT_INVALID_PARAMETER;
       break;
@@ -261,14 +304,46 @@ void pillow_command_execute(const cmd_link_t *link, const pillow_ble_command_t *
     break;
   }
   case PILLOW_WIRE_CMD_QUERY_DEVICE:
-    code = PILLOW_WIRE_RESULT_NOT_READY;
-    break;
+  {
+    uint8_t mac[6]; /* 与 MQTT 订阅主题使用相同的蓝牙接口 MAC。 */
+    if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK)
+    {
+      code = PILLOW_WIRE_RESULT_HARDWARE;
+      break;
+    }
+    char device_id[13]; /* 不含分隔符的十二位大写设备标识。 */
+    snprintf(device_id, sizeof(device_id), "%02X%02X%02X%02X%02X%02X", (unsigned)mac[0],
+      (unsigned)mac[1], (unsigned)mac[2], (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+    const char *fields[] = { device_id, PILLOW_DEVICE_MODEL, PILLOW_HW_VERSION_STRING,
+      PILLOW_FW_VERSION_STRING }; /* 协议规定的四项 UTF-8 字符串，按查询字段顺序排列。 */
+    uint8_t data[4 * (1 + 32)];   /* 每项最多三十二字节，前置一字节长度。 */
+    size_t bytes = 0;             /* 已编码的数据字节数。 */
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+    {
+      size_t length = strlen(fields[i]); /* 当前字段长度，不包含字符串结束符。 */
+      if (length == 0 || length > 32)
+      {
+        code = PILLOW_WIRE_RESULT_STORAGE;
+        break;
+      }
+      data[bytes++] = (uint8_t)length;
+      memcpy(data + bytes, fields[i], length);
+      bytes += length;
+    }
+    if (code != PILLOW_WIRE_RESULT_OK)
+    {
+      break;
+    }
+    finish(link, cmd, code, data, bytes);
+    return;
+  }
   case PILLOW_WIRE_CMD_SET_PRESSURE:
   case PILLOW_WIRE_CMD_STOP:
     code = submit_target(link, command);
     if (code == PILLOW_WIRE_RESULT_OK)
     {
-      const uint8_t accepted[] = { cmd, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK, 0 }; /* 仅表示已入队。 */
+      const uint8_t accepted[] = { cmd, PILLOW_WIRE_STAGE_ACCEPTED, PILLOW_WIRE_RESULT_OK,
+        0 }; /* 仅表示已入队。 */
       link->send(link->conn, link->seq, PILLOW_WIRE_CMD_RESULT, accepted, sizeof(accepted));
       return;
     }

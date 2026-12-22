@@ -60,8 +60,7 @@ esp_err_t drv_buzzer_init(void)
     return ESP_OK;
   }
   /* 在连接LEDC信号前预置关闭电平，避免Q6持续导通。 */
-  esp_err_t err =
-    gpio_set_level(BOARD_BUZZER_PWM_GPIO, BOARD_BUZZER_IDLE_LEVEL); /* GPIO预置结果。 */
+  esp_err_t err = gpio_set_level(BOARD_BUZZER_PWM_GPIO, BOARD_BUZZER_IDLE_LEVEL); /* GPIO预置结果。 */
   if (err == ESP_OK)
   {
     err = gpio_set_direction(BOARD_BUZZER_PWM_GPIO, GPIO_MODE_OUTPUT);
@@ -95,8 +94,7 @@ esp_err_t drv_buzzer_init(void)
   if (err != ESP_OK)
   {
     /* 定时器已配置，尝试将部分配置的通道停在低电平；保留原始错误码。 */
-    (void)ledc_stop(
-      BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
+    ledc_stop(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
     return err;
   }
   err = ledc_stop(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
@@ -116,16 +114,14 @@ esp_err_t drv_buzzer_start(void)
     return ESP_ERR_INVALID_STATE;
   }
   /* 仅唯一所有者调用，使用官方基础示例API，不依赖fade服务。 */
-  esp_err_t err = ledc_set_duty(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL,
-    BOARD_BUZZER_DUTY_HALF); /* 设置512/1024=50%。 */
+  esp_err_t err = ledc_set_duty(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_DUTY_HALF); /* 设置512/1024=50%。 */
   if (err == ESP_OK)
   {
     err = ledc_update_duty(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL);
   }
   if (err != ESP_OK)
   {
-    (void)ledc_stop(
-      BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
+    (void)ledc_stop(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
   }
   return err;
 }
@@ -141,6 +137,5 @@ esp_err_t drv_buzzer_stop(void)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  return ledc_stop(
-    BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
+  return ledc_stop(BOARD_BUZZER_LEDC_SPEED_MODE, BOARD_BUZZER_LEDC_CHANNEL, BOARD_BUZZER_IDLE_LEVEL);
 }

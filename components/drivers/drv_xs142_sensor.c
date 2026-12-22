@@ -24,10 +24,11 @@ typedef struct
   bool filter_ready, zero_calibrated; /* filter_ready：滤波
                                                      就绪标志；zero_calibrated：零点 已校准。 */
   uint32_t bus_generation, sequence, last_raw,
-    same_count;                /* bus_generation：总线 代次；sequence：序号；last_raw：上次
-                                  原始值；same_count：same 数量。 */
-  int64_t filter_q8;           /* filter_q8：滤波 q8。 */
-  int32_t history[3], zero_pa; /* history：history；zero_pa：零点 帕。 */
+    same_count;                  /* bus_generation：总线 代次；sequence：序号；last_raw：上次
+                                    原始值；same_count：same 数量。 */
+  int64_t conversion_started_us; /* 单次转换触发前时刻，拒绝切阀前转换。 */
+  int64_t filter_q8;             /* filter_q8：滤波 q8。 */
+  int32_t history[3], zero_pa;   /* history：history；zero_pa：零点 帕。 */
   unsigned history_count,
     history_index;                  /* history_count：history 数量；history_index：history 索引。 */
   uint16_t zero_target, zero_count; /* zero_target：零点 目标；zero_count：零点 数量。 */
@@ -102,6 +103,7 @@ static esp_err_t start_one(void *arg)
   }
   if (err == ESP_OK)
   {
+    state->conversion_started_us = esp_timer_get_time();
     err = write_reg(XS142_COMMAND, XS142_MEASURE_ONCE);
   }
   return err;
@@ -138,7 +140,7 @@ static esp_err_t read_one(void *arg)
     return ESP_ERR_NOT_FINISHED;
   }
   uint8_t data[5]; /* data：数据。 */
-  sample->acquired_us = esp_timer_get_time();
+  sample->acquired_us = state->conversion_started_us;
   err = read_reg(XS142_DATA, data, sizeof(data));
   if (err != ESP_OK)
   {
@@ -279,7 +281,8 @@ static int32_t filter(channel_state_t *state, int32_t value)
   }
   else
   {
-    state->filter_q8 += ((int64_t)median * 256 - state->filter_q8) / (1U << CONFIG_PILLOW_GZP_IIR_SHIFT);
+    state->filter_q8 +=
+      ((int64_t)median * 256 - state->filter_q8) / (1U << CONFIG_PILLOW_GZP_IIR_SHIFT);
   }
   return (int32_t)(state->filter_q8 / 256);
 }
@@ -300,7 +303,8 @@ esp_err_t drv_xs142_read_all(pillow_pressure_frame_t *out)
   out->sequence = ++s_sequence;
   esp_err_t first = ESP_OK; /* first：首个。 */
   /* Re-attempt mux initialization after unplug/replug or failed recovery. */
-  esp_err_t mux_status = s_initialized ? drv_tca9548a_init() : ESP_ERR_INVALID_STATE; /* mux_status：mux 状态。 */
+  esp_err_t mux_status =
+    s_initialized ? drv_tca9548a_init() : ESP_ERR_INVALID_STATE; /* mux_status：mux 状态。 */
   /* 保留八路帧布局，未安装通道不发起总线事务。 */
   for (unsigned i = BOARD_ZONE_COUNT; i < PILLOW_PRESSURE_COUNT; ++i)
   {

@@ -36,8 +36,7 @@ typedef void (*pillow_mqtt_config_done_t)(uint32_t token, uint8_t result);
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t pillow_mqtt_configure(
-  const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done);
+esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done);
 
 /**
  * @brief 读取 Wi-Fi 和 MQTT 的协议状态值。
@@ -52,3 +51,10 @@ void pillow_mqtt_get_network_status(uint8_t status[2]);
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 void pillow_mqtt_set_ble_priority(bool ready);
+
+/**
+ * @brief 判断周期压力上报是否由 MQTT 接管。
+ * @return Broker 已连接且下行订阅成功时返回 true。
+ * @note 仅用于周期上报选路，不改变指令优先级。
+ */
+bool pillow_mqtt_report_ready(void);
