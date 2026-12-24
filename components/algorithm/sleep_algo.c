@@ -9,7 +9,11 @@
 #endif
 
 #include <math.h>
+#if SA_ENABLE_LOG
+#include <stdio.h>
+#endif
 #include <string.h>
+
 
 /* ───────────────────────── 常量 ───────────────────────── */
 #define SA_FULL      20000.0f   /* 与 20 kPa 气压传感器满量程及部署模型一致 */
@@ -25,7 +29,6 @@
 static float total_delta(const float g[SA_N_ZONE], const float init[SA_N_ZONE]);
 
 typedef struct {
-    float acc[3];
     float g_pa[SA_N_ZONE];
     float init_pa[SA_N_ZONE];
 } sa_frame_internal_t;
@@ -7929,27 +7932,55 @@ void sa_clear_pose_priors(sa_ctx_t *ctx)
     memset(ctx->proto, 0, sizeof(ctx->proto));
 }
 
-static int prior_is_stable(const sa_ctx_t *ctx,
-                           const float samples[][SA_N_ZONE])
+/**
+ * @brief 检查先验样本，记录首个失败窗口，帧号从本批第 1 帧开始。
+ * @param[in] ctx 算法上下文。
+ * @param[in] samples 本批各帧八路压力，单位 Pa。
+ * @return 全部窗口稳定返回 1，否则返回 0。
+ */
+static int prior_is_stable(const sa_ctx_t *ctx, const float samples[][SA_N_ZONE])
 {
-    for (int st = 0; st <= SA_LIB_FRAMES - SA_WIN; ++st) {
-        for (int z = 0; z < SA_N_ZONE; ++z) {
-            float lo = samples[st][z], hi = samples[st][z];
-            if (!isfinite(lo) || lo < 0.0f || lo > 20000.0f) return 0;
-            for (int t = 1; t < SA_WIN; ++t) {
-                const float v = samples[st + t][z];
-                if (!isfinite(v) || v < 0.0f || v > 20000.0f) return 0;
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
-            }
-            if (hi - lo > ctx->cfg.prior_stable_pa) return 0;
+  for (int st = 0; st <= SA_LIB_FRAMES - SA_WIN; ++st)
+  {
+    for (int z = 0; z < SA_N_ZONE; ++z)
+    {
+      float lo = samples[st][z]; /* 窗口最低压力，单位 Pa。 */
+      float hi = lo;             /* 窗口最高压力，单位 Pa。 */
+      for (int t = 0; t < SA_WIN; ++t)
+      {
+        const float v = samples[st + t][z]; /* 当前压力，单位 Pa。 */
+        if (!isfinite(v) || v < 0.0f || v > 20000.0f)
+        {
+#if SA_ENABLE_LOG
+          printf("[SA_PRIOR] invalid G%d window=%d-%d frame=%d value=%.1f Pa\n", z + 1, st + 1,
+            st + SA_WIN, st + t + 1, v);
+#endif
+          return 0;
         }
+        if (v < lo)
+        {
+          lo = v;
+        }
+        if (v > hi)
+        {
+          hi = v;
+        }
+      }
+      if (hi - lo > ctx->cfg.prior_stable_pa)
+      {
+#if SA_ENABLE_LOG
+        printf(
+          "[SA_PRIOR] unstable G%d window=%d-%d min=%.1f max=%.1f range=%.1f threshold=%.1f Pa\n",
+          z + 1, st + 1, st + SA_WIN, lo, hi, hi - lo, ctx->cfg.prior_stable_pa);
+#endif
+        return 0;
+      }
     }
-    return 1;
+  }
+  return 1;
 }
 
-int sa_set_pose_prior(sa_ctx_t *ctx, int pose,
-                      const float samples[][SA_N_ZONE], int sample_count)
+int sa_set_pose_prior(sa_ctx_t *ctx, int pose, const float samples[][SA_N_ZONE], int sample_count)
 {
     if (!ctx || !samples) return SA_ERR_PARAM;
     if (sample_count != SA_LIB_FRAMES) return SA_PRIOR_ERR_COUNT;
@@ -8195,30 +8226,79 @@ static void ring_take(const sa_ctx_t *ctx, int n, float g[][SA_N_ZONE])
     }
 }
 
-/* 窗口内逐路 ΔP 极差是否都低于阈值 */
-static int window_stable(sa_ctx_t *ctx, int n, float th)
+/**
+ * @brief 计算当前窗口各路压差极差，窗口不满时只统计已有数据。
+ * @param[in] ctx 算法上下文。
+ * @param[out] ranges 各路压力极差，单位 Pa。
+ * @return 完整且稳定返回 1，超限返回 0，窗口不足返回 -1。
+ */
+static int window_stable(const sa_ctx_t *ctx, float ranges[SA_N_ZONE])
 {
-    const int use = (n > SA_RING) ? SA_RING : n;
-    ring_take(ctx, use, ctx->work.gbuf);
-    for (int i = 0; i < SA_N_ZONE; ++i) {
-        float lo = 1.0e30f, hi = -1.0e30f;
-        for (int t = 0; t < use; ++t) {
-            const float d = ctx->work.gbuf[t][i] - ctx->ring_init[(int)(ctx->ring_head + SA_RING - 1) % SA_RING][i];
-            if (d < lo) lo = d;
-            if (d > hi) hi = d;
-        }
-        if ((hi - lo) > th) return 0;
+  const unsigned required = ctx->cfg.stable_frames; /* 稳定判定所需帧数。 */
+  const unsigned used = ctx->ring_len < required ? ctx->ring_len : required; /* 实际帧数。 */
+  const unsigned last = (ctx->ring_head + SA_RING - 1U) % SA_RING;           /* 最新帧下标。 */
+  int stable = 1; /* 全部气囊均符合阈值。 */
+  for (unsigned i = 0; i < SA_N_ZONE; ++i)
+  {
+    float lo = 1.0e30f;  /* 窗口最小压差。 */
+    float hi = -1.0e30f; /* 窗口最大压差。 */
+    for (unsigned t = 0; t < used; ++t)
+    {
+      const unsigned index = (last + SA_RING - t) % SA_RING;           /* 从最新帧逆序读取。 */
+      const float d = ctx->ring_g[index][i] - ctx->ring_init[last][i]; /* 沿用最新基准。 */
+      if (d < lo)
+      {
+        lo = d;
+      }
+      if (d > hi)
+      {
+        hi = d;
+      }
     }
-    return 1;
+    ranges[i] = used ? hi - lo : 0.0f;
+    if (ranges[i] > ctx->cfg.stable_pa)
+    {
+      stable = 0;
+    }
+  }
+  if (used < required)
+  {
+    return -1;
+  }
+  return stable;
 }
-
 
 #define SA_MULTI_PA 500.0f
 #define SA_SINGLE_PA 1000.0f
 
 #if SA_ENABLE_LOG
-#include <stdio.h>
-/* One short line per event frame. No registration or periodic output. */
+/**
+ * @brief 在超时清窗和识别切换状态前，记录当前轮全部等待条件。
+ * @param[in] ctx 当前上下文。
+ * @param[in] ranges 各气囊压力极差，单位 Pa。
+ * @param[in] stable 压力稳定判定，负值表示数据不足。
+ * @param[in] active 气动动作标志。
+ * @param[in] source 本轮翻身来源位图。
+ * @param[in] ready 本轮是否可以执行识别。
+ */
+static void log_settle(const sa_ctx_t *ctx, const float *ranges, int stable, int active, int source, int ready)
+{
+  const unsigned used = ctx->ring_len < ctx->cfg.stable_frames ?
+    ctx->ring_len :
+    ctx->cfg.stable_frames; /* 实际窗口长度。 */
+  printf(
+    "[SA_STABLE] seq=%lu window=%u/%u threshold=%.1fPa G1=%.1f G2=%.1f G3=%.1f G4=%.1f G5=%.1f G6=%.1f G7=%.1f G8=%.1f stable=%d\n",
+    (unsigned long)ctx->seq, used, (unsigned)ctx->cfg.stable_frames, ctx->cfg.stable_pa, ranges[0],
+    ranges[1], ranges[2], ranges[3], ranges[4], ranges[5], ranges[6], ranges[7], stable);
+  printf(
+    "[SA_SETTLE] seq=%lu state=%s air_active=%d manual_hold=%u occupied=%u occ_count=%u discard_left=%u quiet_count=%u ring_len=%u pressure_stable=%d settle_wait=%u/%u recovering=%u src=%d ready=%d\n",
+    (unsigned long)ctx->seq, sa_state_name(ctx->state), active, (unsigned)ctx->manual_hold,
+    (unsigned)ctx->occupied, (unsigned)ctx->occ_count, (unsigned)ctx->discard_left,
+    (unsigned)ctx->quiet_count, (unsigned)ctx->ring_len, stable, (unsigned)ctx->settle_wait,
+    (unsigned)ctx->cfg.settle_timeout_frames, (unsigned)ctx->recovering, source, ready);
+}
+
+
 static void print_event(const sa_out_t *o, int source)
 {
     if (!o->event) return;
@@ -8233,33 +8313,6 @@ static void print_event(const sa_out_t *o, int source)
            (unsigned)(o->confidence * 100.f + .5f), (unsigned)o->need_adjust);
 }
 #endif
-
-static int detect_imu_motion(sa_ctx_t *ctx, const sa_frame_internal_t *f)
-{
-    /* Always update the baseline, even in IDLE/SETTLE: avoid stale comparisons. */
-    float d2 = 0.0f;
-    for (int i = 0; i < 3; ++i) {
-        const float d = f->acc[i] - ctx->imu_prev[i];
-        d2 += d*d;
-        ctx->imu_prev[i] = f->acc[i];
-    }
-    if (!ctx->imu_ready) {
-        ctx->imu_ready = 1;
-        ctx->quiet_count = 0;
-        return 0;
-    }
-    const float delta = sqrtf(d2);
-    if (delta > ctx->cfg.turn_delta_th) ctx->quiet_count = 0;
-    else if (ctx->quiet_count < 2) ++ctx->quiet_count;
-    if (!ctx->occupied || ctx->occ_count || ctx->state != SA_ST_MONITOR) {
-        ctx->turn_cnt = 0;
-        return 0;
-    }
-    if (delta > ctx->cfg.turn_delta_th) {
-        if (ctx->turn_cnt < 65535u) ctx->turn_cnt++;
-    } else ctx->turn_cnt = 0;
-    return ctx->turn_cnt >= ctx->cfg.turn_frames;
-}
 
 /* Motion source bits: 1 IMU, 2 multi-zone, 4 single-zone. */
 static int detect_pressure_motion(const sa_ctx_t *ctx)
@@ -8281,14 +8334,95 @@ static int detect_pressure_motion(const sa_ctx_t *ctx)
     return source;
 }
 
-static int detect_turn(sa_ctx_t *ctx, const sa_frame_internal_t *f)
+/**
+ * @brief 按时间顺序检测批内及跨批运动。
+ * @param[in,out] ctx 算法上下文。
+ * @param[in] accel_g 三轴加速度。
+ * @param[in] imu_count 本轮有效样本数。
+ * @return 运动来源位图。
+ */
+static int detect_turn_batch(sa_ctx_t *ctx, const float accel_g[][SA_IMU_AXES], uint16_t imu_count)
 {
-    const int imu = detect_imu_motion(ctx, f);
-    if (!ctx->occupied || ctx->occ_count || ctx->state != SA_ST_MONITOR || ctx->recovering) return 0;
-    const int source = imu | detect_pressure_motion(ctx);
-    if (!source) return 0;
-    ctx->turn_cnt = 0;
-    return source;
+  int imu = 0; /* 三轴运动标志。 */
+#if SA_ENABLE_LOG
+  float peak = 0.0f;        /* 本批相邻三轴样本差值的最大模长。 */
+  unsigned hits = 0;        /* 超过运动阈值的比较次数。 */
+  unsigned comparisons = 0; /* 含上一批末笔的实际比较次数。 */
+#endif
+  int batch_motion = 0; /* 本批是否出现运动。 */
+  for (int n = 0; n < imu_count; ++n)
+  {
+    float d2 = 0.0f; /* 三轴差值平方和。 */
+    for (int axis = 0; axis < SA_IMU_AXES; ++axis)
+    {
+      const float d = accel_g[n][axis] - ctx->imu_prev[axis]; /* 当前轴差值。 */
+      d2 += d * d;
+      ctx->imu_prev[axis] = accel_g[n][axis];
+    }
+    if (!ctx->imu_ready)
+    {
+      ctx->imu_ready = 1;
+      continue;
+    }
+    const float delta = sqrtf(d2);                     /* 三轴差值模长，单位 g。 */
+    const int moving = delta > ctx->cfg.turn_delta_th; /* 当前样本是否触发运动。 */
+#if SA_ENABLE_LOG
+    ++comparisons;
+    hits += moving;
+    if (delta > peak)
+    {
+      peak = delta;
+    }
+#endif
+    if (moving)
+    {
+      batch_motion = 1;
+    }
+    if (!ctx->occupied || ctx->occ_count || ctx->state != SA_ST_MONITOR)
+    {
+      ctx->turn_cnt = 0;
+    }
+    else if (moving)
+    {
+      if (ctx->turn_cnt < 65535u)
+      {
+        ctx->turn_cnt++;
+      }
+      if (ctx->turn_cnt >= ctx->cfg.turn_frames)
+      {
+        imu = 1;
+      }
+    }
+    else
+    {
+      ctx->turn_cnt = 0;
+    }
+  }
+  if (batch_motion)
+  {
+    ctx->quiet_count = 0;
+  }
+  else if (ctx->quiet_count < 2)
+  {
+    ++ctx->quiet_count;
+  }
+#if SA_ENABLE_LOG
+  printf(
+    "[SA_IMU] seq=%lu count=%u comparisons=%u max_delta=%.5fg threshold=%.5fg motion_count=%u quiet_count=%u\n",
+    (unsigned long)ctx->seq, (unsigned)imu_count, comparisons, peak, ctx->cfg.turn_delta_th, hits,
+    (unsigned)ctx->quiet_count);
+#endif
+  if (!ctx->occupied || ctx->occ_count || ctx->state != SA_ST_MONITOR || ctx->recovering)
+  {
+    return 0;
+  }
+  const int source = imu | detect_pressure_motion(ctx); /* 合并后的运动来源。 */
+  if (!source)
+  {
+    return 0;
+  }
+  ctx->turn_cnt = 0;
+  return source;
 }
 
 /* 侧卧方向启发式：A/B 两行左右列 ΔP 之和比较 */
@@ -8363,167 +8497,303 @@ static void compute_adjust(const sa_ctx_t *ctx, int prev_pose, int new_pose,
     }
 }
 
-static int sa_step_internal(sa_ctx_t *ctx, const sa_frame_internal_t *frame, int active, sa_out_t *out)
+/**
+ * @brief 融合一轮压力和有效加速度序列。
+ * @param[in,out] ctx 算法上下文。
+ * @param[in] frame 气压快照。
+ * @param[in] accel_g 三轴加速度。
+ * @param[in] imu_count 有效样本数。
+ * @param[in] active 气动动作标志。
+ * @param[out] out 姿态及调压建议。
+ * @return 算法状态码。
+ */
+static int sa_step_internal(sa_ctx_t *ctx, const sa_frame_internal_t *frame, const float accel_g[][SA_IMU_AXES], uint16_t imu_count, int active, sa_out_t *out)
 {
-    if (!ctx || !frame || !out) return SA_ERR_PARAM;
-    memset(out, 0, sizeof(*out));
-    out->sequence = ++ctx->seq;
-    if (!ctx->user_ready || !ctx->initial_ready) return SA_ERR_NOT_READY;
-    for (int i = 0; i < SA_N_ZONE; ++i) {
-        out->current_pa[i] = (int32_t)frame->g_pa[i];
-        out->initial_pa[i] = frame->init_pa[i];
-        out->pressure_change_pa[i] = frame->g_pa[i] - frame->init_pa[i];
-    }
-    int source = 0;
-    if (active) {
-        /* Pump samples cannot contribute to any consecutive evidence. */
-        sa_reset_window(ctx);
-    } else {
-        ring_push(ctx, frame);
-        const float tot = total_delta(frame->g_pa, frame->init_pa);
-        const int crossing = ctx->occupied ? tot < ctx->cfg.occ_off_pa : tot > ctx->cfg.occ_on_pa;
-        const unsigned required = ctx->occupied ? ctx->cfg.occ_off_frames : ctx->cfg.occ_on_frames;
-        if (!crossing) ctx->occ_count = 0;
-        else if (++ctx->occ_count >= required) {
-            ctx->occ_count = 0;
-            if (ctx->occupied) {
-                ctx->occupied = 0;
-                ctx->pose = SA_POSE_EMPTY;
-                ctx->side = SA_SIDE_UNKNOWN;
-                sa_reset_window(ctx);
-                out->event |= SA_EV_LEAVE;
-            } else {
-                ctx->occupied = 1;
-                ctx->state = SA_ST_SETTLE;
-                ctx->settle_wait = 0;
-                ctx->pending_recog = 1;
-                out->event |= SA_EV_OCCUPY;
-            }
-        }
-
-        if (ctx->occupied && ctx->occ_count && ctx->state == SA_ST_SETTLE)
-            ctx->ring_len = 0;
-        source = detect_turn(ctx, frame);
-        if (source) {
-            out->event |= SA_EV_TURN;
-            ctx->pending_turn_report = ctx->pending_recog = 1;
-            ctx->state = SA_ST_SETTLE;
-            ctx->settle_wait = ctx->ring_len = ctx->quiet_count = 0;
-            ctx->discard_left = ctx->cfg.transient_frames;
-        }
-    }
-
-    /* Discard the trigger and the next N samples. Count the following
-       idle calls against the budget; a stable last sample wins. */
-    if (!active && !source && ctx->occupied && ctx->state == SA_ST_SETTLE) {
-        if (ctx->settle_wait < UINT16_MAX) ++ctx->settle_wait;
-        if (ctx->discard_left) {
-            --ctx->discard_left;
-            ctx->ring_len = 0;
-        }
-        const int ready = !ctx->occ_count && !ctx->discard_left &&
-            ctx->quiet_count >= 2 && ctx->ring_len >= ctx->cfg.stable_frames &&
-            window_stable(ctx, (int)ctx->cfg.stable_frames, ctx->cfg.stable_pa);
-        if (!ready && ctx->pending_recog && ctx->settle_wait >= ctx->cfg.settle_timeout_frames) {
-            /* Cancel this event once. Re-arm on fresh stable evidence only. */
-            out->event |= SA_EV_TIMEOUT;
-            ctx->pending_recog = ctx->pending_turn_report = 0;
-            ctx->recovering = 1;
-            ctx->ring_len = 0;
-        } else if (ready) {
-            /* ── 睡姿识别 ── */
-            float prior[SA_PRIOR_N];
-            float probs[SA_N_CLASS];
-            ring_take(ctx, SA_WIN, ctx->work.gbuf);
-            const float *init = ctx->ring_init[(int)(ctx->ring_head + SA_RING - 1) % SA_RING];
-            for (int t = 0; t < SA_WIN; ++t)
-                build_frame_features(ctx->work.gbuf[t], init,
-                                     ctx->work.win.ch[t], ctx->work.win.ph[t]);
-            build_prior(&ctx->user, prior);
-            infer_window(ctx, &ctx->work.win, prior, probs);
-
-            int cand = 0;
-            for (int i = 1; i < SA_N_CLASS; ++i) if (probs[i] > probs[cand]) cand = i;
-            const float conf = probs[cand];
-            out->event |= SA_EV_RECOGNIZED;
-            out->confidence = conf;
-            for (int i = 0; i < SA_N_CLASS; ++i) out->probabilities[i] = probs[i];
-            if (ctx->pending_turn_report) {
-                out->event |= SA_EV_TURN_RESULT;
-                out->turn_result_ready = 1;
-                ctx->pending_turn_report = 0;
-            }
-
-            const int prev_pose = ctx->pose;
-            int new_pose = prev_pose;
-            if (conf < ctx->cfg.conf_th) {
-                out->event |= SA_EV_REJECT;
-                new_pose = SA_POSE_UNKNOWN;
-            } else if (cand == SA_POSE_EMPTY) {
-                new_pose = SA_POSE_EMPTY;
-            } else if (prev_pose == SA_POSE_UP || prev_pose == SA_POSE_SIDE) {
-                /* 仰↔侧切换需满足最小领先优势 */
-                const float lead = (cand == SA_POSE_UP)
-                                 ? (probs[SA_POSE_UP] - probs[SA_POSE_SIDE])
-                                 : (probs[SA_POSE_SIDE] - probs[SA_POSE_UP]);
-                new_pose = (cand != prev_pose && lead < ctx->cfg.margin_th) ? prev_pose : cand;
-            } else {
-                new_pose = cand;
-            }
-
-            ctx->pose = (uint8_t)new_pose;
-            if (new_pose == SA_POSE_SIDE) ctx->side = (uint8_t)side_direction(ctx);
-            else ctx->side = SA_SIDE_UNKNOWN;
-
-            if (new_pose != prev_pose) {
-                out->event |= SA_EV_POSE_CHANGED;
-                const int hold = ctx->manual_hold || ctx->wb_active || ctx->recovering;
-                if (!hold &&
-                    ((prev_pose == SA_POSE_SIDE && new_pose == SA_POSE_UP) ||
-                     (prev_pose == SA_POSE_UP && new_pose == SA_POSE_SIDE))) {
-                    compute_adjust(ctx, prev_pose, new_pose, out->adjust_pa,
-                                   out->order, &out->loaded_mask, &out->event);
-                    out->event |= SA_EV_ADJUST;
-                    for (int i = 0; i < SA_N_ZONE; ++i)
-                        out->target_pa[i] = out->current_pa[i] + out->adjust_pa[i];
-                    ctx->wb_active = 1;
-                }
-            }
-            ctx->recovering = 0;
-            ctx->state = SA_ST_MONITOR;
-            ctx->pending_recog = 0;
-        }
-    }
-
-    out->pose = ctx->pose;
-    out->side = ctx->side;
-    out->state = ctx->state;
-    out->lib_state = ctx->lib_state;
-    out->need_adjust = (out->event & SA_EV_ADJUST) ? 1u : 0u;
-    out->turn_detected = (out->event & SA_EV_TURN) ? 1u : 0u;
+  if (!ctx || !frame || !out)
+  {
+    return SA_ERR_PARAM;
+  }
+  memset(out, 0, sizeof(*out));
+  out->sequence = ++ctx->seq;
+  if (!ctx->user_ready || !ctx->initial_ready)
+  {
+    return SA_ERR_NOT_READY;
+  }
+  for (int i = 0; i < SA_N_ZONE; ++i)
+  {
+    out->current_pa[i] = (int32_t)frame->g_pa[i];
+    out->initial_pa[i] = frame->init_pa[i];
+    out->pressure_change_pa[i] = frame->g_pa[i] - frame->init_pa[i];
+  }
+  int source = 0; /* 运动来源位图。 */
 #if SA_ENABLE_LOG
-    print_event(out, source);
+  printf("[SA_PRESS] seq=%lu G1=%ld G2=%ld G3=%ld G4=%ld G5=%ld G6=%ld G7=%ld G8=%ld Pa\n",
+    (unsigned long)ctx->seq, (long)out->current_pa[0], (long)out->current_pa[1],
+    (long)out->current_pa[2], (long)out->current_pa[3], (long)out->current_pa[4],
+    (long)out->current_pa[5], (long)out->current_pa[6], (long)out->current_pa[7]);
+  if (active)
+  {
+    printf("[SA_IMU] seq=%lu count=%u skipped=air_active\n", (unsigned long)ctx->seq,
+      (unsigned)imu_count);
+  }
 #endif
-    return SA_OK;
+  if (active)
+  {
+    /* Pump samples cannot contribute to any consecutive evidence. */
+    sa_reset_window(ctx);
+  }
+  else
+  {
+    ring_push(ctx, frame);
+    const float tot = total_delta(frame->g_pa, frame->init_pa); /* 各区总压力变化。 */
+    const int crossing = ctx->occupied ? tot < ctx->cfg.occ_off_pa :
+                                        tot > ctx->cfg.occ_on_pa; /* 占枕状态是否越过阈值。 */
+    const unsigned required =
+      ctx->occupied ? ctx->cfg.occ_off_frames : ctx->cfg.occ_on_frames; /* 确认状态所需帧数。 */
+    if (!crossing)
+    {
+      ctx->occ_count = 0;
+    }
+    else if (++ctx->occ_count >= required)
+    {
+      ctx->occ_count = 0;
+      if (ctx->occupied)
+      {
+        ctx->occupied = 0;
+        ctx->pose = SA_POSE_EMPTY;
+        ctx->side = SA_SIDE_UNKNOWN;
+        sa_reset_window(ctx);
+        out->event |= SA_EV_LEAVE;
+      }
+      else
+      {
+        ctx->occupied = 1;
+        ctx->state = SA_ST_SETTLE;
+        ctx->settle_wait = 0;
+        ctx->pending_recog = 1;
+        out->event |= SA_EV_OCCUPY;
+      }
+    }
+
+    if (ctx->occupied && ctx->occ_count && ctx->state == SA_ST_SETTLE)
+    {
+      ctx->ring_len = 0;
+    }
+    source = detect_turn_batch(ctx, accel_g, imu_count);
+    if (source)
+    {
+      out->event |= SA_EV_TURN;
+      ctx->pending_turn_report = ctx->pending_recog = 1;
+      ctx->state = SA_ST_SETTLE;
+      ctx->settle_wait = ctx->ring_len = ctx->quiet_count = 0;
+      ctx->discard_left = ctx->cfg.transient_frames;
+    }
+  }
+
+  /* Discard the trigger and the next N samples. Count the following
+     idle calls against the budget; a stable last sample wins. */
+  const int settling =
+    !active && !source && ctx->occupied && ctx->state == SA_ST_SETTLE; /* 本轮进入稳定判定。 */
+  if (settling)
+  {
+    if (ctx->settle_wait < UINT16_MAX)
+    {
+      ++ctx->settle_wait;
+    }
+    if (ctx->discard_left)
+    {
+      --ctx->discard_left;
+      ctx->ring_len = 0;
+    }
+  }
+  float ranges[SA_N_ZONE];                       /* 即使 IMU 仍在运动，也独立统计压力稳定性。 */
+  const int stable = window_stable(ctx, ranges); /* 未满窗不能参与识别。 */
+  const int ready = settling && !ctx->occ_count && !ctx->discard_left && ctx->quiet_count >= 2 &&
+    stable == 1; /* 当前识别条件。 */
+#if SA_ENABLE_LOG
+  log_settle(ctx, ranges, stable, active, source, ready);
+#endif
+  if (settling)
+  {
+    if (!ready && ctx->pending_recog && ctx->settle_wait >= ctx->cfg.settle_timeout_frames)
+    {
+      /* Cancel this event once. Re-arm on fresh stable evidence only. */
+      out->event |= SA_EV_TIMEOUT;
+      ctx->pending_recog = ctx->pending_turn_report = 0;
+      ctx->recovering = 1;
+      ctx->ring_len = 0;
+    }
+    else if (ready)
+    {
+      /* ── 睡姿识别 ── */
+      float prior[SA_PRIOR_N]; /* 姿态先验。 */
+      float probs[SA_N_CLASS]; /* 各类别概率。 */
+      ring_take(ctx, SA_WIN, ctx->work.gbuf);
+      const float *init =
+        ctx->ring_init[(int)(ctx->ring_head + SA_RING - 1) % SA_RING]; /* 最近一帧的基准压力。 */
+      for (int t = 0; t < SA_WIN; ++t)
+      {
+        build_frame_features(ctx->work.gbuf[t], init, ctx->work.win.ch[t], ctx->work.win.ph[t]);
+      }
+      build_prior(&ctx->user, prior);
+      infer_window(ctx, &ctx->work.win, prior, probs);
+
+      int cand = 0; /* 候选姿态。 */
+      for (int i = 1; i < SA_N_CLASS; ++i)
+      {
+        if (probs[i] > probs[cand])
+        {
+          cand = i;
+        }
+      }
+      const float conf = probs[cand]; /* 候选置信度。 */
+      out->event |= SA_EV_RECOGNIZED;
+      out->confidence = conf;
+      for (int i = 0; i < SA_N_CLASS; ++i)
+      {
+        out->probabilities[i] = probs[i];
+      }
+      if (ctx->pending_turn_report)
+      {
+        out->event |= SA_EV_TURN_RESULT;
+        out->turn_result_ready = 1;
+        ctx->pending_turn_report = 0;
+      }
+
+      const int prev_pose = ctx->pose; /* 上一次姿态。 */
+      int new_pose = prev_pose;        /* 本次姿态。 */
+      if (conf < ctx->cfg.conf_th)
+      {
+        out->event |= SA_EV_REJECT;
+        new_pose = SA_POSE_UNKNOWN;
+      }
+      else if (cand == SA_POSE_EMPTY)
+      {
+        new_pose = SA_POSE_EMPTY;
+      }
+      else if (prev_pose == SA_POSE_UP || prev_pose == SA_POSE_SIDE)
+      {
+        /* 仰↔侧切换需满足最小领先优势 */
+        const float lead = (cand == SA_POSE_UP) ?
+          (probs[SA_POSE_UP] - probs[SA_POSE_SIDE]) :
+          (probs[SA_POSE_SIDE] - probs[SA_POSE_UP]); /* 两类概率差。 */
+        new_pose = (cand != prev_pose && lead < ctx->cfg.margin_th) ? prev_pose : cand;
+      }
+      else
+      {
+        new_pose = cand;
+      }
+
+      ctx->pose = (uint8_t)new_pose;
+      if (new_pose == SA_POSE_SIDE)
+      {
+        ctx->side = (uint8_t)side_direction(ctx);
+      }
+      else
+      {
+        ctx->side = SA_SIDE_UNKNOWN;
+      }
+
+      if (new_pose != prev_pose)
+      {
+        out->event |= SA_EV_POSE_CHANGED;
+        const int hold = ctx->manual_hold || ctx->wb_active || ctx->recovering; /* 调压抑制标志。 */
+        if (!hold &&
+          ((prev_pose == SA_POSE_SIDE && new_pose == SA_POSE_UP) ||
+            (prev_pose == SA_POSE_UP && new_pose == SA_POSE_SIDE)))
+        {
+          compute_adjust(
+            ctx, prev_pose, new_pose, out->adjust_pa, out->order, &out->loaded_mask, &out->event);
+          out->event |= SA_EV_ADJUST;
+          for (int i = 0; i < SA_N_ZONE; ++i)
+          {
+            out->target_pa[i] = out->current_pa[i] + out->adjust_pa[i];
+          }
+          ctx->wb_active = 1;
+        }
+      }
+      ctx->recovering = 0;
+      ctx->state = SA_ST_MONITOR;
+      ctx->pending_recog = 0;
+    }
+  }
+
+  out->pose = ctx->pose;
+  out->side = ctx->side;
+  out->state = ctx->state;
+  out->lib_state = ctx->lib_state;
+  out->need_adjust = (out->event & SA_EV_ADJUST) ? 1u : 0u;
+  out->turn_detected = (out->event & SA_EV_TURN) ? 1u : 0u;
+#if SA_ENABLE_LOG
+  print_event(out, source);
+#endif
+  return SA_OK;
 }
 
-int sa_process(sa_ctx_t *ctx, const int32_t pressure_pa[SA_N_ZONE], const float accel_g[3], uint8_t air_active, sa_out_t *out)
+/**
+ * @brief 每轮完整气压仅推进一次姿态状态机。
+ * @param[in,out] ctx 算法上下文。
+ * @param[in] pressure_pa 本轮八路气压，单位 Pa。
+ * @param[in] accel_g 时间升序的三轴加速度，单位 g。
+ * @param[in] imu_count 有效样本数，范围为 1 至 SA_IMU_SAMPLES_PER_FRAME。
+ * @param[in] air_active 两轮间是否出现气动动作。
+ * @param[out] out 姿态及调压建议。
+ * @return 成功返回 SA_OK，参数错误返回 SA_ERR_PARAM。
+ */
+int sa_process(sa_ctx_t *ctx, const int32_t pressure_pa[SA_N_ZONE], const float accel_g[][SA_IMU_AXES], uint16_t imu_count, uint8_t air_active, sa_out_t *out)
 {
-    if (out) memset(out, 0, sizeof(*out));
-    if (!ctx || !pressure_pa || !accel_g || !out || air_active > 1) return SA_ERR_PARAM;
-    if (!ctx->initial_ready || !ctx->user_ready) return SA_ERR_NOT_READY;
-    sa_frame_internal_t frame;
-    for (int i = 0; i < 3; ++i) {
-        /* Arithmetic safety bound, not a sensor full-scale specification.
-         * Three squared differences of values <= 2^60 cannot overflow float. */
-        if (!isfinite(accel_g[i]) || fabsf(accel_g[i]) > 0x1p60f) return SA_ERR_PARAM;
-        frame.acc[i] = accel_g[i];
+  if (out)
+  {
+    memset(out, 0, sizeof(*out));
+  }
+  if (!ctx || !pressure_pa || !accel_g || !out || air_active > 1 || imu_count == 0 ||
+    imu_count > SA_IMU_SAMPLES_PER_FRAME)
+  {
+#if SA_ENABLE_LOG
+    printf("[SA][ERROR] sa_process invalid argument imu_count=%u imu_capacity=%u air_active=%u\n",
+      (unsigned)imu_count, (unsigned)SA_IMU_SAMPLES_PER_FRAME, (unsigned)air_active);
+#endif
+    return SA_ERR_PARAM;
+  }
+  if (!ctx->initial_ready || !ctx->user_ready)
+  {
+#if SA_ENABLE_LOG
+    printf("[SA][NOT_READY] user=%u initial=%u lib=%u\n", (unsigned)ctx->user_ready,
+      (unsigned)ctx->initial_ready, (unsigned)ctx->lib_state);
+#endif
+    return SA_ERR_NOT_READY;
+  }
+#if SA_ENABLE_LOG
+  if (ctx->seq == 0u)
+  {
+    printf("[SA][INIT] user=1 initial=1 lib=%u mode=%s imu_capacity=%u imu_count=%u\n",
+      (unsigned)ctx->lib_state, ctx->cfg.use_lib && ctx->lib_state == SA_LIB_READY ? "personal" : "fallback",
+      (unsigned)SA_IMU_SAMPLES_PER_FRAME, (unsigned)imu_count);
+  }
+#endif
+  sa_frame_internal_t frame; /* 当前压力快照。 */
+  for (int n = 0; n < imu_count; ++n)
+  {
+    for (int i = 0; i < SA_IMU_AXES; ++i)
+    {
+      /* Arithmetic safety bound, not a sensor full-scale specification. */
+      if (!isfinite(accel_g[n][i]) || fabsf(accel_g[n][i]) > 0x1p60f)
+      {
+#if SA_ENABLE_LOG
+        printf("[SA][ERROR] invalid IMU index=%d axis=%c imu_count=%u\n", n, "XYZ"[i], (unsigned)imu_count);
+#endif
+        return SA_ERR_PARAM;
+      }
     }
-    for (int i = 0; i < SA_N_ZONE; ++i) {
-        if (pressure_pa[i] < 0 || pressure_pa[i] > 20000)
-            return SA_ERR_PARAM;
-        frame.g_pa[i] = (float)pressure_pa[i]; /* Exact for integer Pa in [0, 20000]. */
-        frame.init_pa[i] = ctx->initial_pa[i];
+  }
+  for (int i = 0; i < SA_N_ZONE; ++i)
+  {
+    if (pressure_pa[i] < 0 || pressure_pa[i] > 20000)
+    {
+      return SA_ERR_PARAM;
     }
-    return sa_step_internal(ctx, &frame, air_active, out);
+    frame.g_pa[i] = (float)pressure_pa[i]; /* Exact for integer Pa in [0, 20000]. */
+    frame.init_pa[i] = ctx->initial_pa[i];
+  }
+  return sa_step_internal(ctx, &frame, accel_g, imu_count, air_active, out);
 }

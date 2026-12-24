@@ -5,7 +5,7 @@ set(IDF_TARGET "esp32s3" CACHE STRING "Matrix pillow MCU")
 set(COMPONENTS main)
 # 切换功能宏时重新计算组件依赖。
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/components/system/pillow_features.h")
+    "${CMAKE_CURRENT_SOURCE_DIR}/components/algorithm/posture_service.h")
 # 版本值仅在公共头文件定义；读取后同步给ESP-IDF应用描述及OTA校验。
 set(pillow_version_header "${CMAKE_CURRENT_SOURCE_DIR}/components/system/pillow_version.h")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pillow_version_header}")

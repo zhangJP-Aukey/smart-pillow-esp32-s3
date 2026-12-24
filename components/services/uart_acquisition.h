@@ -14,7 +14,12 @@
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t uart_acquisition_init(void);
-/* Called only by sensor_task; copies data, never blocks on serial output.
+/**
+ * @brief 读取串口任务已确认的采集请求。
+ * @return 活动会话编号，零表示停止扫描。
+ */
+uint32_t uart_acquisition_session(void);
+/* 复制完整快照，不在采集任务中等待串口发送。
  * boot_state: -1=fault, 0=boot filling, 1=boot filling complete. */
 /**
  * @brief 将最新压力快照与充气阶段覆盖写入单槽队列，供串口采样任务使用。

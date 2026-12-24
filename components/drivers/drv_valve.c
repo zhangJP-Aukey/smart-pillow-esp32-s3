@@ -315,20 +315,41 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
   return err;
 }
 
-/** @brief 保持当前气囊阀位，只拉高 GV02，参数与限制见头文件。 */
-esp_err_t drv_valve_enable_fill_b(uint8_t channel)
+/**
+ * @brief 保持测压支路，只切换指定公共阀，参数及停泵约束见头文件。
+ */
+esp_err_t drv_valve_set_common(uint8_t channel, drv_valve_route_t route, bool open)
 {
 #ifdef BOARD_SHARED_BOOT_TEST
   _Static_assert((1U << BOARD_FILL_B_INDEX) == DRV_VALVE_GV02_MASK, "GV02 index mismatch");
   if (!owner() || !s_status.initialized || s_status.inhibited || s_status.faulted || !permitted() ||
-    channel >= BOARD_BAG_COUNT || s_status.commanded_mask != BOARD_BAG_MASK(channel))
+    channel >= BOARD_BAG_COUNT)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  esp_err_t err = write_pin(BOARD_FILL_B_INDEX, true); /* 仅更新充气 B 阀。 */
+  unsigned index = BOARD_FILL_B_INDEX; /* 默认操作充气公共阀。 */
+  if (route == DRV_VALVE_ROUTE_VENT)
+  {
+    index = BOARD_RELEASE_INDEX;
+  }
+  else if (route != DRV_VALVE_ROUTE_INFLATE)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+  const uint16_t mask = 1U << index;           /* 本次唯一允许改变的公共阀。 */
+  uint16_t expected = BOARD_BAG_MASK(channel); /* 操作前必须只有目标支路及预期公共阀。 */
+  if (!open)
+  {
+    expected |= mask;
+  }
+  if (s_status.commanded_mask != expected)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+  esp_err_t err = write_pin(index, open); /* 不改写气囊阀输出。 */
   if (err == ESP_OK)
   {
-    s_status.commanded_mask |= DRV_VALVE_GV02_MASK;
+    s_status.commanded_mask = expected ^ mask;
   }
   else
   {
@@ -340,8 +361,18 @@ esp_err_t drv_valve_enable_fill_b(uint8_t channel)
   return err;
 #else
   (void)channel;
+  (void)route;
+  (void)open;
   return ESP_ERR_NOT_SUPPORTED;
 #endif
+}
+
+/**
+ * @brief 保持当前气囊阀位，仅打开 GV02，参数与限制见头文件。
+ */
+esp_err_t drv_valve_enable_fill_b(uint8_t channel)
+{
+  return drv_valve_set_common(channel, DRV_VALVE_ROUTE_INFLATE, true);
 }
 
 /**

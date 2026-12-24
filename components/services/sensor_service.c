@@ -105,7 +105,7 @@ void sensor_service_poll(void)
   if (frame.channel[0].valid && (!(s_last_valid & 1U) || frame.published_us >= next_log_us))
   {
 #ifdef BOARD_SHARED_BOOT_TEST
-    ESP_LOGI("pressure", "main line=%ldPa", (long)frame.channel[0].pressure_pa);
+    //ESP_LOGI("pressure", "main line=%ldPa", (long)frame.channel[0].pressure_pa);
 #else
     ESP_LOGI("pressure", "G1 pressure=%ldPa", (long)frame.channel[0].pressure_pa);
 #endif
@@ -180,7 +180,7 @@ esp_err_t sensor_service_read(pillow_sensor_snapshot_t *snapshot)
   snapshot->snapshot_id = frame.sequence;
   snapshot->timestamp_us = frame.published_us;
   snapshot->valid_mask = frame.valid_mask;
-  for (unsigned i = 0; i < 8; ++i)
+  for (unsigned i = 0; i < PILLOW_PRESSURE_COUNT; ++i) // 8
   {
     snapshot->zone[i].pressure_pa = frame.channel[i].pressure_pa;
     snapshot->zone[i].timestamp_us = frame.channel[i].acquired_us;

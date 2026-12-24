@@ -7,9 +7,18 @@
 #pragma once
 
 #include "esp_err.h"
-#include "bag_pressure.h"
+#include "pressure_data.h"
 #include <stdbool.h>
 #include <stdint.h>
+
+/**
+ * @brief 供算法读取八气囊分时压力、逐路时间戳和有效位。
+ * @param[out] out 输出压力帧。
+ * @param[in] max_age_ms 算法允许的最大龄期，必须大于零。
+ * @return ESP_OK 八路均有效，ESP_ERR_NOT_FINISHED 不完整或过期，其他为错误码。
+ * @note 仅复制缓存，不切阀；各路非同时测量，首次完整扫描前不能按完整帧使用。
+ */
+esp_err_t pillow_bag_pressures_get(pillow_pressure_frame_t *out, uint32_t max_age_ms);
 
 /* Application pressures in Pa: skip >= target at boot/selection,
  * otherwise keep the current channel inflating until target + offset. */
@@ -36,7 +45,8 @@ typedef enum
   BOOT_FILL_SETTLE,
   BOOT_FILL_FINAL_SAMPLE,
   BOOT_FILL_DONE,
-  BOOT_FILL_FAULT
+  BOOT_FILL_FAULT,
+  BOOT_FILL_MAIN_TRACE /* 全关后只观测主干残压。 */
 } boot_fill_state_t;
 
 typedef struct

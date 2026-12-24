@@ -5,19 +5,25 @@
  * @date 2026-12-22
  */
 #pragma once
+
+/* 注释下一行关闭睡姿算法，重新编译后生效。 */
+#define PILLOW_ENABLE_ALGORITHM
+
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 #include "sleep_algo.h"
 
 typedef struct
 {
-  int32_t pa[8];          /* 本轮 G1 至 G8 的校零压力，单位 Pa。 */
-  int64_t acquired_us[8]; /* 每路最后一次有效转换的触发时间。 */
-  float accel_g[3];       /* 轮末三轴加速度，包含重力。 */
-  int64_t imu_us;         /* 三轴采样时间。 */
-  int64_t end_us;         /* 轮询结束时间。 */
-  uint32_t round;         /* 包含丢弃轮次的序号。 */
-  uint32_t air_epoch;     /* 启动充气或外部调压接管的代次。 */
+  int32_t pa[8];                                        /* 本轮 G1 至 G8 的校零压力，单位 Pa。 */
+  int64_t acquired_us[8];                               /* 每路最后一次有效转换的触发时间。 */
+  float accel_g[SA_IMU_SAMPLES_PER_FRAME][SA_IMU_AXES]; /* 从早到晚排列的本轮三轴加速度。 */
+  uint16_t imu_count;                                   /* 本轮实际有效样本数。 */
+  int64_t imu_us;                                       /* 三轴采样时间。 */
+  int64_t end_us;                                       /* 轮询结束时间。 */
+  uint32_t round;                                       /* 包含丢弃轮次的序号。 */
+  uint32_t air_epoch;                                   /* 启动充气或外部调压接管的代次。 */
 } posture_frame_t;
 
 /**
@@ -36,6 +42,13 @@ void posture_service_submit(const posture_frame_t *frame);
  * @brief 由 Core 1 识别任务串行处理最新快照。
  */
 void posture_service_poll(void);
+
+/**
+ * @brief 切换采集暂停状态，等待正在处理的旧帧自然结束。
+ * @param[in] pause 采集或手动接管时为真。
+ * @return 已完成切换返回真，旧帧处理未结束时由所有者下轮再试。
+ */
+bool posture_service_pause(bool pause);
 
 typedef struct
 {

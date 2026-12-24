@@ -7,10 +7,8 @@
 #include "pillow_services.h"
 #include "drv_rgb.h"
 #include "drv_buzzer.h"
-#include "pillow_features.h"
-#ifdef PILLOW_ENABLE_ALGORITHM
 #include "posture_service.h"
-#endif
+#include "board_pressure.h"
 #include "task_manager.h"
 #include "event_manager.h"
 #include "device_state.h"
@@ -115,11 +113,13 @@ static void framework_task(void *arg)
     else if (id == PILLOW_TASK_PRESSURE)
     {
       sensor_service_poll();
+#ifndef BOARD_SHARED_BOOT_TEST
       pillow_sensor_snapshot_t snapshot; /* 刚发布的压力业务快照。 */
       if (sensor_service_read(&snapshot) == ESP_OK)
       {
         uart_acquisition_publish(&snapshot, boot_fill_sampling_state());
       }
+#endif
     }
     else if (id == PILLOW_TASK_UI)
     {
@@ -193,9 +193,8 @@ esp_err_t pillow_services_start(void)
   }
   /* Sensor initialization has a defined order, never C argument-evaluation order. */
   esp_err_t sensor_status = pillow_sensor_service_init(); /* sensor_status：传感器 状态。 */
-  ESP_LOGI("framework", "sensor=%s valve=%s pump=%s safety=%s storage=%s",
-    esp_err_to_name(sensor_status), esp_err_to_name(pillow_valve_service_init()),
-    esp_err_to_name(pillow_pump_service_init()), esp_err_to_name(pillow_safety_service_init()),
+  ESP_LOGI("framework", "sensor=%s valve=%s safety=%s storage=%s", esp_err_to_name(sensor_status),
+    esp_err_to_name(pillow_valve_service_init()), esp_err_to_name(pillow_safety_service_init()),
     esp_err_to_name(pillow_storage_service_init()));
 #ifdef PILLOW_ENABLE_ALGORITHM
   ESP_LOGI("framework", "algorithm=%s", esp_err_to_name(posture_service_init()));

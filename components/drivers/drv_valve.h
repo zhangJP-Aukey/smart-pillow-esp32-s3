@@ -54,6 +54,16 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route);
  */
 esp_err_t drv_valve_enable_fill_b(uint8_t channel);
 
+/**
+ * @brief 保持当前气囊支路，单独开关充气或泄气公共阀。
+ * @param[in] channel 当前选通的零基气囊编号。
+ * @param[in] route 充气或自然泄气方向。
+ * @param[in] open 是否打开指定公共阀。
+ * @return 命令写入成功返回 ESP_OK，否则返回错误码。
+ * @note 仅由执行器所有者停泵后调用，拒绝交叉导通。
+ */
+esp_err_t drv_valve_set_common(uint8_t channel, drv_valve_route_t route, bool open);
+
 typedef struct
 {
   bool initialized, inhibited,

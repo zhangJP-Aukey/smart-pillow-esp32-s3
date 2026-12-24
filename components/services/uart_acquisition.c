@@ -6,7 +6,9 @@
  */
 #include "uart_acquisition.h"
 
+#include <stdatomic.h>
 #include <stdarg.h>
+#include "board_pressure.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +48,37 @@ static struct
     last_timestamp_us; /* started_us：已启动 微秒；next_us：下次 微秒；deadline_us：截止时间
                           微秒；last_timestamp_us：上次 时间戳 微秒。 */
 } s_session;           /* s_session：会话。 */
+
+static _Atomic uint32_t s_scan_session; /* Core0 发布，Core1 只读，零表示无采集请求。 */
+static int64_t s_last_hello_us;         /* 采集期间依赖上位机既有的每秒握手。 */
+
+/**
+ * @brief 获取当前已确认的上位机采样请求。
+ * @return 活动会话编号，零表示无请求。
+ */
+uint32_t uart_acquisition_session(void)
+{
+  return atomic_load(&s_scan_session);
+}
+
+/**
+ * @brief 检查七类训练标签，兼容旧版定量采样的两种未细分标签。
+ * @param[in] label 上位机发送的睡姿编码。
+ * @return 标签受支持时返回真。
+ */
+static bool valid_posture(const char *label)
+{
+  static const char *const labels[] = { "empty", "left-side", "mid-side", "right-side", "left-up",
+    "mid-up", "right-up", "side", "up" }; /* 可接受的串口标签。 */
+  for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i)
+  {
+    if (strcmp(label, labels[i]) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
 
 static char s_rx[FRAME_SIZE];                /* s_rx：接收。 */
 static size_t s_rx_used;                     /* s_rx_used：接收 已使用。 */
@@ -229,6 +262,7 @@ static void command(char *line)
   }
   if (!strcmp(fields[1], "HELLO") && count == 3)
   {
+    s_last_hello_us = esp_timer_get_time();
     send_frame(
       "P1,INFO,%lu,%d,%d,%d,%u", (unsigned long)id, ready, s_session.active, MIN_PERIOD_MS, MAX_N);
   }
@@ -313,11 +347,10 @@ static void command(char *line)
   {
     uint32_t height, weight, n,
       period; /* height：高度；weight：weight；n：元素数量；period：周期。 */
-    if (count != 9 ||
-      (strcmp(fields[3], "empty") && strcmp(fields[3], "side") && strcmp(fields[3], "up")) ||
+    if (count != 9 || !valid_posture(fields[3]) ||
       (strcmp(fields[4], "male") && strcmp(fields[4], "female")) ||
       !number(fields[5], 300, 2500, &height) || !number(fields[6], 1000, 300000, &weight) ||
-      !number(fields[7], 1, MAX_N, &n) || !number(fields[8], MIN_PERIOD_MS, 60000, &period))
+      !number(fields[7], 0, MAX_N, &n) || !number(fields[8], MIN_PERIOD_MS, 60000, &period))
     {
       error_frame(id, "BAD_ARGS");
       return;
@@ -337,6 +370,7 @@ static void command(char *line)
     s_session.n = n;
     s_session.period_ms = period;
     s_session.started_us = esp_timer_get_time();
+    s_last_hello_us = s_session.started_us;
     s_session.next_us = s_session.started_us;
     s_session.deadline_us = s_session.started_us + 10000000;
     s_session.active =
@@ -404,6 +438,18 @@ static void sample_if_due(void)
     return;
   }
   int64_t now = esp_timer_get_time(); /* now：当前时间。 */
+  if (boot_fill_sampling_state() != 1)
+  {
+    s_session.active = false;
+    error_frame(s_session.id, "NOT_READY");
+    return;
+  }
+  if (now - s_last_hello_us >= 10000000)
+  {
+    s_session.active = false;
+    error_frame(s_session.id, "HOST_TIMEOUT");
+    return;
+  }
   if (now >= s_session.deadline_us)
   {
     s_session.active = false;
@@ -426,12 +472,27 @@ static void sample_if_due(void)
   {
     return;
   }
+  /* 整轮发布后仍执行原有新鲜度检查，分时读取的 G1 允许早于 G8。 */
+  const int64_t max_age = (int64_t)CONFIG_PILLOW_SNAPSHOT_MAX_AGE_MS * 1000; /* 发布后最大延迟。 */
+  if (now - p->timestamp_us > max_age)
+  {
+    return;
+  }
   for (int i = 0; i < PILLOW_PRESSURE_CHANNEL_COUNT; ++i)
   {
     const pillow_pressure_reading_t *r = &p->zone[i]; /* r：r。 */
     if (r->quality != PILLOW_QUALITY_VALID || r->timestamp_us <= s_session.started_us ||
-      r->timestamp_us > now ||
-      now - r->timestamp_us > (int64_t)CONFIG_PILLOW_SNAPSHOT_MAX_AGE_MS * 1000)
+      r->timestamp_us > p->timestamp_us)
+    {
+      return;
+    }
+#ifdef BOARD_SHARED_BOOT_TEST
+    if (p->timestamp_us - r->timestamp_us >
+        (int64_t)BOARD_BAG_COUNT * BOARD_SCAN_SLOT_MS * 1000 + max_age ||
+      (i > 0 && r->timestamp_us <= p->zone[i - 1].timestamp_us))
+#else
+    if (now - r->timestamp_us > max_age)
+#endif
     {
       return;
     }
@@ -453,7 +514,7 @@ static void sample_if_due(void)
   ++s_session.count;
   s_session.next_us = p->timestamp_us + (int64_t)s_session.period_ms * 1000;
   s_session.deadline_us = s_session.next_us + 10000000;
-  if (s_session.count == s_session.n)
+  if (s_session.n != 0 && s_session.count == s_session.n)
   {
     s_session.active = false;
     send_frame("P1,DONE,%lu,%lu", (unsigned long)s_session.id, (unsigned long)s_session.count);
@@ -490,7 +551,9 @@ static void uart_task(void *arg)
         strcmp(result.status, "PREEMPTED"))
       {
         s_regulating = false;
-        s_target_fault = strcmp(result.status, "DONE") != 0;
+        /* 目标未达仍上报 TIMEOUT，仅在所有者确认关断并恢复后开放采集。 */
+        s_target_fault = strcmp(result.status, "DONE") != 0 &&
+          (strcmp(result.status, "TIMEOUT") != 0 || pressure_target_sampling_state() != 1);
       }
       ESP_LOGI(TAG, "TX TARGET_STATUS: id=%lu status=%s", (unsigned long)result.id, result.status);
       if (!send_frame("P1,TARGET_STATUS,%lu,%s", (unsigned long)result.id, result.status))
@@ -499,6 +562,7 @@ static void uart_task(void *arg)
       }
     }
     sample_if_due();
+    atomic_store(&s_scan_session, s_session.active ? s_session.id : 0U);
   }
 }
 

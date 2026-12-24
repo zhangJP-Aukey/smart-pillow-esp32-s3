@@ -28,3 +28,18 @@ void imu_service_wait(void);
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t imu_service_get_sample(qma6100_sample_t *out);
+
+#define IMU_HISTORY_CAPACITY 128U /* 连续三轴样本缓存容量。 */
+
+/**
+ * @brief 按时间升序复制扫描窗口内的有效三轴样本。
+ * @param[in] start_us 本轮起点，包含该时刻。
+ * @param[out] batch 独立的三轴样本数组。
+ * @param[in] capacity 数组容量。
+ * @param[out] count 实际复制数量。
+ * @param[out] latest_us 最后一笔采集时间。
+ * @return 无数据、采集断档或窗口溢出时返回错误码。
+ */
+// clang-format off
+esp_err_t imu_service_get_batch(int64_t start_us, float batch[][3], uint16_t capacity, uint16_t *count, int64_t *latest_us);
+// clang-format on

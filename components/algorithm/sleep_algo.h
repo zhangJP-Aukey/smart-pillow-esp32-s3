@@ -7,18 +7,27 @@
 extern "C" {
 #endif
 
-#define SA_ALGO_VERSION    "baseline-specialists-3.3.0"
+#define SA_ALGO_VERSION    "baseline-specialists-3.4.1"
+#define SA_IMU_AXES 3 /* 三轴加速度维数。 */
 #define SA_N_ZONE          8
 #define SA_N_CLASS         3
 #define SA_WIN             8
 #define SA_FEAT_DIM        32
-#define SA_LIB_FRAMES      80
+#define SA_LIB_FRAMES      40//80
 #define SA_LIB_STRIDE      4
 #define SA_LIB_WINDOWS     19
 #define SA_NETWORKS        20
 #define SA_N_SEED          4
 #define SA_RING            16
 #define SA_SVM_WIN         10
+
+/* 每轮容量上限，实际处理 imu_count 笔。按时间升序传入真实样本，禁止补齐。 */
+#ifndef SA_IMU_SAMPLES_PER_FRAME
+#define SA_IMU_SAMPLES_PER_FRAME 128
+#endif
+#if SA_IMU_SAMPLES_PER_FRAME < 1 || SA_IMU_SAMPLES_PER_FRAME > UINT16_MAX
+#error "SA_IMU_SAMPLES_PER_FRAME must fit a positive uint16_t"
+#endif
 
 #define SA_OK               0
 #define SA_ERR_PARAM        1
@@ -160,7 +169,7 @@ typedef struct {
     float initial_pa[SA_N_ZONE];
     float ring_g[SA_RING][SA_N_ZONE];
     float ring_init[SA_RING][SA_N_ZONE];
-    float imu_prev[3];
+    float imu_prev[SA_IMU_AXES]; /* 上一笔有效三轴加速度，供跨批比较。 */
     uint8_t imu_ready;
     uint8_t recovering; /* First stable recheck cannot request adjustment. */
 
@@ -215,16 +224,26 @@ void sa_clear_pose_priors(sa_ctx_t *ctx);
  * the first new sample. Never use this as an actuator acknowledgement. */
 void sa_reset_window(sa_ctx_t *ctx);
 
-/* One fresh synchronized snapshot per call. Device owns all clocks.
+/* One fresh complete pressure scan plus its ordered IMU batch per call.
  * air_active=1 if ANY inflation/deflation since last accepted sample.
  * If reporting paused, latch 1 through the first resumed call, then send
  * fresh idle samples. Never replay stale pressure to fill a gap.
- * Pressure is int32_t Pa. IMU compares adjacent fresh samples.
+ * Pressure is int32_t Pa. IMU compares adjacent samples within the batch and
+ * across batches. Only the first imu_count samples are valid.
  * Pending departure blocks both motion paths, recognition and adjustment.
  * Motion: last 4 frames, >=2 ranges >500 Pa or any >1000 Pa.
  * SA_EV_TURN indicates a candidate only. */
-int sa_process(sa_ctx_t *ctx, const int32_t pressure_pa[SA_N_ZONE],
-               const float accel_g[3], uint8_t air_active, sa_out_t *out);
+/**
+ * @brief 每轮完整气压仅推进一次姿态状态机。
+ * @param[in,out] ctx 算法上下文。
+ * @param[in] pressure_pa 本轮八路气压，单位 Pa。
+ * @param[in] accel_g 时间升序的三轴加速度，单位 g。
+ * @param[in] imu_count 有效样本数，范围为 1 至 SA_IMU_SAMPLES_PER_FRAME。
+ * @param[in] air_active 两轮间是否出现气动动作。
+ * @param[out] out 姿态及调压建议。
+ * @return 成功返回 SA_OK，参数错误返回 SA_ERR_PARAM。
+ */
+int sa_process(sa_ctx_t *ctx, const int32_t pressure_pa[SA_N_ZONE], const float accel_g[][SA_IMU_AXES], uint16_t imu_count, uint8_t air_active, sa_out_t *out);
 
 /* 独立窗口按末帧压差总和 > occ_on_pa 判在枕，实时接口沿用迟滞。 */
 int sa_infer_window(sa_ctx_t *ctx, const float samples[][SA_N_ZONE], int n,
