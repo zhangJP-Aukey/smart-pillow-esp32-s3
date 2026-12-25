@@ -1,6 +1,6 @@
 /**
  * @file pressure_target.c
- * @brief 在Core1唯一所有者内执行多来源目标调压，支持抽气或自然放气并停机复测。
+ * @brief 在Core1唯一所有者内执行多来源目标调压，双向连续动作到补偿截止值。
  * @author zhang
  * @date 2026-12-08
  */
@@ -16,19 +16,28 @@
 #define TARGET_ACTIVE_DEFLATE PILLOW_ENABLE_ACTIVE_DEFLATE
 #endif
 #include "sensor_service.h"
+#include "continuous_target.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include <string.h>
 
+#ifndef BOARD_SHARED_BOOT_TEST
 typedef enum
 {
-  TARGET_SELECT, /* 共享主干先接通当前气囊，再读取 U3。 */
   TARGET_WAIT_SAMPLE,
   TARGET_WAIT_ROUTE,
   TARGET_DRIVING,
 } target_phase_t;
+
+static bool s_inflate;         /* 独立测压板动作方向。 */
+static int32_t s_cutoff_pa;    /* 当前动态截止压力。 */
+static int64_t s_deadline_us;  /* 当前支路超时时刻。 */
+static target_phase_t s_phase; /* 独立测压板的阀稳定和驱动阶段。 */
+#else
+static target_run_t s_run; /* 通信请求的单路执行进度。 */
+#endif
 
 static QueueHandle_t s_requests;                  /* 三个来源共用的调压命令队列。 */
 static QueueHandle_t s_results[TARGET_SOURCES];   /* 各自的结果队列，避免跨链路抢读。 */
@@ -38,21 +47,15 @@ static SemaphoreHandle_t s_stop_slots[TARGET_SOURCES];     /* 停止独立预约
 static TaskHandle_t s_owner;                               /* 与泵阀相同的Core1唯一所有者。 */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED; /* 只读状态发布锁。 */
 static int s_sampling = -2;                                /* -2未接管，-1故障，0执行，1完成。 */
-static bool s_active, s_taken, s_inflate;                  /* 请求活动、接管、方向和泵需求。 */
+static bool s_active, s_taken;                             /* 请求活动和接管标志。 */
 static pressure_target_request_t s_request;                /* 当前命令副本。 */
 static unsigned s_channel;                                 /* 当前逻辑通道。 */
-static uint32_t s_max_run_ms;                              /* 驱动允许的单次泵运行期限。 */
 #ifdef BOARD_SHARED_BOOT_TEST
-_Static_assert(PILLOW_TARGET_MAX_PA + BOARD_BOOT_OFFSET_PA <= BOARD_PRESSURE_MAX_PA,
-  "Shared inflation cutoff exceeds pressure range");
 _Static_assert(BOARD_BAG_COUNT == PILLOW_PRESSURE_CHANNEL_COUNT, "P1 bag count mismatch");
 #else
-static bool s_use_pump;     /* 原独立测压板的抽气或充气泵动作。 */
-static int64_t s_pulse_us; /* 独立测压板放气脉冲期限。 */
+static bool s_use_pump; /* 原独立测压板的抽气或充气泵动作。 */
 #endif
-static int32_t s_cutoff_pa; /* 充气含补偿、放气无补偿的停止阈值。 */
-static int64_t s_next_us, s_deadline_us; /* 稳定等待及每路总期限。 */
-static target_phase_t s_phase;                       /* 等待样本、等待阀稳定或驱动中。 */
+static int64_t s_next_us; /* 等待选通或重试关断的时刻。 */
 
 /**
  * @brief 原子发布串口可见的调压状态，避免Core0读取Core1更新中的数据。
@@ -121,6 +124,7 @@ static void finish(const char *status, bool success)
   s_next_us = esp_timer_get_time() + 1000000;
 }
 
+#ifndef BOARD_SHARED_BOOT_TEST
 /**
  * @brief 检查当前通道帧有效性、逻辑编号及采集和发布时间，拒绝未来或超龄压力。
  * @param[in] frame 最新压力帧。
@@ -130,12 +134,8 @@ static void finish(const char *status, bool success)
  */
 static bool fresh(const pillow_pressure_frame_t *frame, int64_t now)
 {
-#ifdef BOARD_SHARED_BOOT_TEST
-  const unsigned sensor = BOARD_MAIN_SENSOR_INDEX; /* 当前选通气囊共用 U3。 */
-#else
-  const unsigned sensor = s_channel; /* 独立传感器按逻辑通道读取。 */
-#endif
-  const pillow_pressure_sample_t *sample = &frame->channel[sensor];      /* 当前压力样本。 */
+  const unsigned sensor = s_channel;                                /* 独立传感器按逻辑通道读取。 */
+  const pillow_pressure_sample_t *sample = &frame->channel[sensor]; /* 当前压力样本。 */
   const int64_t age = (int64_t)CONFIG_PILLOW_SNAPSHOT_MAX_AGE_MS * 1000; /* 最大龄期。 */
   return (frame->valid_mask & (1U << sensor)) && sample->valid && sample->error == PRESSURE_OK &&
     sample->logical_channel == sensor && sample->acquired_us > 0 && sample->acquired_us <= now &&
@@ -143,6 +143,7 @@ static bool fresh(const pillow_pressure_frame_t *frame, int64_t now)
     now - frame->published_us <= age;
 }
 
+#endif
 /**
  * @brief 创建跨核请求、结果及容量预约资源，分配失败时释放已创建的资源。
  * @return ESP_OK成功，重复初始化或资源不足返回错误。
@@ -214,20 +215,12 @@ esp_err_t pressure_target_bind_owner(void)
   }
   drv_pump_status_t pump;   /* 泵状态快照。 */
   drv_valve_status_t valve; /* 阀状态快照。 */
-  drv_pump_config_t config; /* 运行期限配置。 */
   if (drv_pump_get_status(&pump) != ESP_OK || pump.state != DRV_PUMP_STOPPED ||
     drv_valve_get_status(&valve) != ESP_OK || !valve.initialized || valve.inhibited ||
-    valve.faulted || drv_pump_get_config(&config) != ESP_OK)
+    valve.faulted)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  s_max_run_ms = config.max_run_ms;
-#ifdef BOARD_SHARED_BOOT_TEST
-  if (s_max_run_ms > PILLOW_BOOT_FILL_TIMEOUT_MS)
-  {
-    s_max_run_ms = PILLOW_BOOT_FILL_TIMEOUT_MS;
-  }
-#endif
   portENTER_CRITICAL(&s_lock);
   s_owner = xTaskGetCurrentTaskHandle();
   portEXIT_CRITICAL(&s_lock);
@@ -247,12 +240,11 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
   {
     return ESP_ERR_INVALID_ARG;
   }
-  unsigned allowed = BOARD_ZONE_MASK; /* 旧板和其他通信来源沿用现有允许范围。 */
 #ifdef BOARD_SHARED_BOOT_TEST
-  if (request->source == TARGET_UART)
-  {
-    allowed = BOARD_BAG_ALL_MASK;
-  }
+  /* 共享测压气路的三种通信来源统一使用逻辑气囊掩码。 */
+  const unsigned allowed = BOARD_BAG_ALL_MASK;
+#else
+  const unsigned allowed = BOARD_ZONE_MASK; /* 独立测压气路沿用实际装配通道掩码。 */
 #endif
   if (request->mask & ~allowed)
   {
@@ -260,9 +252,7 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
   }
   for (unsigned i = 0; i < PILLOW_PRESSURE_CHANNEL_COUNT; ++i)
   {
-    if ((request->mask & (1U << i)) &&
-      (request->target_pa[i] < PILLOW_TARGET_MIN_PA ||
-        request->target_pa[i] > PILLOW_TARGET_MAX_PA))
+    if ((request->mask & (1U << i)) && !target_in_range(request->target_pa[i]))
     {
       return ESP_ERR_INVALID_ARG;
     }
@@ -338,141 +328,54 @@ int pressure_target_sampling_state(void)
 
 #ifdef BOARD_SHARED_BOOT_TEST
 /**
- * @brief 保持单一气囊选通，充气停泵后复测，自然泄气首次达到目标即结束本路。
- * @param[in] pump 本轮泵驱动状态。
- * @param[in] valve 本轮阀命令状态。
- * @note 仅执行器所有者调用。每个通道独立计时，切换前先关断。
+ * @brief 以通信请求顺序调用共用控制器，终态立即全关。
+ * @param[in] pump 本轮泵状态。
  */
-static void poll_shared_target(const drv_pump_status_t *pump, const drv_valve_status_t *valve)
+static void poll_shared_target(const drv_pump_status_t *pump)
 {
-  const int32_t target = s_request.target_pa[s_channel]; /* 当前气囊绝对目标，单位 Pa。 */
-  const bool driving = s_phase == TARGET_DRIVING;        /* 当前是否处于连续调压阶段。 */
-  const bool filling = driving && s_inflate;             /* 只有充气允许泵启动。 */
-  const bool running =
-    pump->state == DRV_PUMP_STARTING || pump->state == DRV_PUMP_RUNNING; /* 泵运行态。 */
-  uint16_t expected = 0; /* 切路之前必须全关，测量时只打开当前气囊阀。 */
-  if (s_phase != TARGET_SELECT)
+  const int32_t target = s_request.target_pa[s_channel]; /* 当前气囊目标压力。 */
+  if (s_run.state == RUN_SELECT)
   {
-    expected = BOARD_BAG_MASK(s_channel);
-    if (driving)
-    {
-      expected |= filling ? DRV_VALVE_GV02_MASK : BOARD_RELEASE_MASK;
-    }
+    s_run = (target_run_t){ .channel = s_channel, .target = target };
   }
-  if (valve->commanded_mask != expected || (filling && !running) ||
-    (!filling && (pump->state != DRV_PUMP_STOPPED || !pump->outputs_commanded_off)))
+  const target_run_state_t next = target_run_poll(&s_run, pump); /* 本轮执行结果。 */
+  if (next == RUN_STALE || next == RUN_FAULT)
   {
-    finish("OUTPUT_ERROR", false);
+    finish(next == RUN_STALE ? "STALE_DATA" : "OUTPUT_ERROR", false);
     return;
   }
-  if (s_phase == TARGET_SELECT)
+  if (next == RUN_TIMEOUT)
   {
-    if (drv_valve_select_route(s_channel, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
-    {
-      finish("OUTPUT_ERROR", false);
-      return;
-    }
-    const int64_t selected = esp_timer_get_time(); /* 选通命令完成时间，拒绝之前触发的转换。 */
-    s_next_us = selected + (int64_t)BOARD_BAG_SETTLE_MS * 1000;
-    s_deadline_us = selected + (int64_t)PILLOW_TARGET_TIMEOUT_MS * 1000;
-    s_phase = TARGET_WAIT_SAMPLE;
-    ESP_LOGI("target", "id=%lu G%u SELECT target=%ldPa", (unsigned long)s_request.id,
-      s_channel + 1U, (long)target);
-    return;
-  }
-  pillow_pressure_frame_t frame;                                   /* U3 最近一次采集快照。 */
-  const esp_err_t err = sensor_service_get_pressure_frame(&frame); /* 采集服务返回值。 */
-  const int64_t now = esp_timer_get_time();                        /* 复制后再检查转换时刻。 */
-  if (err != ESP_OK || !fresh(&frame, now))
-  {
-    finish("STALE_DATA", false);
-    return;
-  }
-  const pillow_pressure_sample_t *sample = &frame.channel[BOARD_MAIN_SENSOR_INDEX]; /* 主干读数。 */
-  const int32_t pa = sample->unfiltered_pa - sample->zero_offset_pa; /* 避免跨路滤波残留。 */
-  if (pa < BOARD_PRESSURE_MIN_PA || pa > BOARD_PRESSURE_MAX_PA)
-  {
-    finish("STALE_DATA", false);
-    return;
-  }
-  if (now >= s_deadline_us)
-  {
-    fault_report_set(REPORT_ACTION_TIMEOUT, s_channel + 1U, true);
-    ESP_LOGW("target", "id=%lu G%u TIMEOUT current=%ld target=%ld Pa", (unsigned long)s_request.id,
-      s_channel + 1U, (long)pa, (long)target);
-    /* 目标超时结束整批，成功关断后恢复轮询，向上位机保留超时终态。 */
     finish("TIMEOUT", true);
+    fault_report_set(REPORT_ACTION_TIMEOUT, s_channel + 1U, true);
     return;
   }
-  const int32_t diff = target - pa; /* 正值充气，负值自然泄气。 */
-  if (driving)
-  {
-    /* 充气沿用上电补偿，自然放气到目标即关阀，期间保持气路连续选通。 */
-    if (filling ? pa < s_cutoff_pa : pa > s_cutoff_pa)
-    {
-      return;
-    }
-    const drv_valve_route_t route =
-      filling ? DRV_VALVE_ROUTE_INFLATE : DRV_VALVE_ROUTE_VENT; /* 公共阀方向。 */
-    if ((filling && drv_pump_stop() != ESP_OK) ||
-      drv_valve_set_common(s_channel, route, false) != ESP_OK)
-    {
-      finish("OUTPUT_ERROR", false);
-      return;
-    }
-    ESP_LOGI("target", "id=%lu G%u %s_STOP current=%ld target=%ld cutoff=%ld",
-      (unsigned long)s_request.id, s_channel + 1U, filling ? "FILL" : "VENT", (long)pa,
-      (long)target, (long)s_cutoff_pa);
-    if (filling)
-    {
-      s_phase = TARGET_WAIT_SAMPLE;
-      s_next_us = esp_timer_get_time() + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
-      return;
-    }
-    /* 泄气阀已关闭，直接结束本路，避免主干压力回升后再次开阀。 */
-  }
-  else if (sample->acquired_us < s_next_us)
-  {
-    return;
-  }
-  const bool vent_done = driving && !filling; /* 本次自然放气已到达或越过截止压力。 */
-  if (vent_done || (diff >= -PILLOW_TARGET_TOLERANCE_PA && diff <= PILLOW_TARGET_TOLERANCE_PA))
+  if (next == RUN_DONE)
   {
     if (stop_outputs() != ESP_OK)
     {
       finish("OUTPUT_ERROR", false);
       return;
     }
-    ESP_LOGI("target", "id=%lu G%u DONE current=%ld target=%ld diff=%+ld Pa",
-      (unsigned long)s_request.id, s_channel + 1U, (long)pa, (long)target, (long)diff);
+    ESP_LOGI("target", "id=%lu G%u DONE before=%ld target=%ld last=%ld",
+      (unsigned long)s_request.id, s_channel + 1U, (long)s_run.before, (long)target,
+      (long)s_run.last);
     ++s_channel;
-    s_phase = TARGET_SELECT;
+    s_run.state = RUN_SELECT;
     return;
   }
-  s_inflate = diff > 0;
-  s_cutoff_pa = target + (s_inflate ? BOARD_BOOT_OFFSET_PA : 0);
-  if (s_inflate)
+  if (s_run.state != next && (next == RUN_FILL || next == RUN_VENT))
   {
-    if (drv_valve_enable_fill_b(s_channel) != ESP_OK || drv_pump_run(s_max_run_ms) != ESP_OK)
-    {
-      finish("OUTPUT_ERROR", false);
-      return;
-    }
+    ESP_LOGI("target", "id=%lu G%u %s current=%ld target=%ld cutoff=%ld",
+      (unsigned long)s_request.id, s_channel + 1U, next == RUN_FILL ? "FILL" : "VENT",
+      (long)s_run.before, (long)target, (long)s_run.cutoff);
   }
-  else if (drv_valve_set_common(s_channel, DRV_VALVE_ROUTE_VENT, true) != ESP_OK)
-  {
-    finish("OUTPUT_ERROR", false);
-    return;
-  }
-  s_phase = TARGET_DRIVING;
-  ESP_LOGI("target", "id=%lu G%u %s current=%ld target=%ld cutoff=%ld pump=%d",
-    (unsigned long)s_request.id, s_channel + 1U, s_inflate ? "FILL" : "VENT", (long)pa,
-    (long)target, (long)s_cutoff_pa, s_inflate);
+  s_run.state = next;
 }
 #endif
 
 /**
- * @brief 接收抢占请求并逐路闭环调压，执行阀稳定等待、硬件泵监测和停机后新样本复测。
+ * @brief 接收抢占请求并逐路闭环调压，仅在动作前测量并判断容差。
  * @return true已接管，false仍运行原上电充气流程。
  * @note 仅泵阀所有者调用，任何活动阶段数据失效或驱动异常都会关断。
  */
@@ -518,11 +421,11 @@ bool pressure_target_poll(void)
     s_active = s_taken = true;
     s_channel = 0;
 #ifdef BOARD_SHARED_BOOT_TEST
-    s_phase = TARGET_SELECT;
+    s_run.state = RUN_SELECT;
 #else
     s_phase = TARGET_WAIT_SAMPLE;
-    s_next_us = now + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
-    s_deadline_us = now + (int64_t)PILLOW_TARGET_TIMEOUT_MS * 1000;
+    s_next_us = now + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000; /* 接管后等待首份新压力。 */
+    s_deadline_us = PILLOW_TARGET_DEADLINE_US(now);
 #endif
     publish_state(0);
     report("RUNNING");
@@ -564,10 +467,10 @@ bool pressure_target_poll(void)
     return true;
   }
 #ifdef BOARD_SHARED_BOOT_TEST
-  poll_shared_target(&pump, &valve);
+  poll_shared_target(&pump);
   return true;
 #else
-  if (now >= s_deadline_us)
+  if (esp_timer_get_time() >= s_deadline_us)
   {
     fault_report_set(REPORT_ACTION_TIMEOUT, s_channel + 1, true);
     finish("TIMEOUT", false);
@@ -605,27 +508,35 @@ bool pressure_target_poll(void)
       return true;
     }
   }
-  if (s_phase == TARGET_DRIVING)
+  if (s_phase == TARGET_DRIVING && s_use_pump && pump.state != DRV_PUMP_STARTING &&
+    pump.state != DRV_PUMP_RUNNING)
   {
-    if (s_use_pump && pump.state != DRV_PUMP_STARTING && pump.state != DRV_PUMP_RUNNING)
-    {
-      finish("OUTPUT_ERROR", false);
-      return true;
-    }
-    bool reached = s_inflate ?
+    finish("OUTPUT_ERROR", false);
+    return true;
+  }
+  if (s_phase != TARGET_WAIT_SAMPLE)
+  {
+    /* 放气阀选通即开始泄气，等待阀稳定期间也须检查补偿截止值。 */
+    const bool reached = s_inflate ?
       (pressure >= s_cutoff_pa || raw >= s_cutoff_pa) :
       (pressure <= s_cutoff_pa || raw <= s_cutoff_pa); /* 防止滤波滞后延迟停止。 */
-    if (reached || (!s_inflate && now >= s_pulse_us))
+    if (reached)
     {
       if (stop_outputs() != ESP_OK)
       {
         finish("OUTPUT_ERROR", false);
         return true;
       }
+      ++s_channel;
       s_phase = TARGET_WAIT_SAMPLE;
-      s_next_us = esp_timer_get_time() + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
+      s_next_us = now;
+      s_deadline_us = PILLOW_TARGET_DEADLINE_US(now);
+      return true;
     }
-    return true;
+    if (s_phase == TARGET_DRIVING)
+    {
+      return true;
+    }
   }
   if (now < s_next_us || frame.channel[s_channel].acquired_us < s_next_us)
   {
@@ -633,42 +544,24 @@ bool pressure_target_poll(void)
   }
   if (s_phase == TARGET_WAIT_ROUTE)
   {
-    if ((s_inflate && difference <= PILLOW_TARGET_TOLERANCE_PA) ||
-      (!s_inflate && difference >= -PILLOW_TARGET_TOLERANCE_PA))
-    {
-      if (stop_outputs() != ESP_OK)
-      {
-        finish("OUTPUT_ERROR", false);
-        return true;
-      }
-      s_phase = TARGET_WAIT_SAMPLE;
-      s_next_us = now + (int64_t)PILLOW_TARGET_SETTLE_MS * 1000;
-      return true;
-    }
-    if (s_use_pump && drv_pump_run(s_max_run_ms) != ESP_OK)
+    if (s_use_pump && drv_pump_run_until(s_deadline_us) != ESP_OK)
     {
       finish("OUTPUT_ERROR", false);
       return true;
     }
-    uint32_t magnitude =
-      difference < 0 ? (uint32_t)-difference : (uint32_t)difference; /* 压力误差幅度。 */
-    uint32_t pulse_ms = magnitude > PILLOW_TARGET_FINE_RANGE_PA ?
-      PILLOW_TARGET_COARSE_PULSE_MS :
-      PILLOW_TARGET_FINE_PULSE_MS; /* 放气粗细脉冲时限。 */
-    s_pulse_us = now + (int64_t)pulse_ms * 1000;
     s_phase = TARGET_DRIVING;
     return true;
   }
   if (difference >= -PILLOW_TARGET_TOLERANCE_PA && difference <= PILLOW_TARGET_TOLERANCE_PA)
   {
     ++s_channel;
-    s_deadline_us = now + (int64_t)PILLOW_TARGET_TIMEOUT_MS * 1000;
+    s_deadline_us = PILLOW_TARGET_DEADLINE_US(now);
     s_next_us = now;
     return true;
   }
   s_inflate = difference > 0;
   s_use_pump = s_inflate || TARGET_ACTIVE_DEFLATE;
-  s_cutoff_pa = s_request.target_pa[s_channel] + (s_inflate ? PILLOW_BOOT_FILL_OFFSET_PA : 0);
+  s_cutoff_pa = target_cutoff(s_request.target_pa[s_channel], s_inflate);
   esp_err_t err = stop_outputs(); /* 换路前的关断结果。 */
   if (err == ESP_OK)
   {
@@ -682,7 +575,9 @@ bool pressure_target_poll(void)
     return true;
   }
   s_phase = TARGET_WAIT_ROUTE;
-  s_next_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000;
+  now = esp_timer_get_time();
+  s_deadline_us = PILLOW_TARGET_DEADLINE_US(now);
+  s_next_us = now + (int64_t)PILLOW_BOOT_FILL_SETTLE_MS * 1000;
   ESP_LOGI("target", "id=%lu G%u pressure=%ld target=%ld cutoff=%ld mode=%s pump=%d",
     (unsigned long)s_request.id, s_channel + 1, (long)pressure,
     (long)s_request.target_pa[s_channel], (long)s_cutoff_pa,

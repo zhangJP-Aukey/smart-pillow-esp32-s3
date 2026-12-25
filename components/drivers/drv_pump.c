@@ -86,8 +86,7 @@ static esp_err_t timing_config(void)
  */
 static esp_err_t validate_limits(void)
 {
-  if (!s_config.feedback_timeout_ms || !s_config.power_settle_ms ||
-    s_config.max_run_ms <= s_config.power_settle_ms)
+  if (!s_config.feedback_timeout_ms || !s_config.power_settle_ms)
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -757,17 +756,17 @@ esp_err_t drv_pump_init(void)
 
 /**
  * @brief 校验所有者、期限及反馈，先关断旧输出再开启升压，记录运行期限并进入供电等待状态。
- * @param[in] duration_ms 持续时间 毫秒。
+ * @param[in] deadline_us 本路选通后确定的绝对截止时间，单位微秒。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t drv_pump_run(uint32_t duration_ms)
+esp_err_t drv_pump_run_until(int64_t deadline_us)
 {
   if (!is_owner() || s_status.state != DRV_PUMP_STOPPED || !s_backend_ready)
   {
     return ESP_ERR_INVALID_STATE;
   }
-  if (duration_ms <= s_config.power_settle_ms || duration_ms > s_config.max_run_ms)
+  if (deadline_us <= esp_timer_get_time())
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -785,6 +784,11 @@ esp_err_t drv_pump_run(uint32_t duration_ms)
   {
     return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
   }
+  /* 反馈采集和关断期间也消耗本路调压时间。 */
+  if (esp_timer_get_time() >= deadline_us)
+  {
+    return ESP_ERR_TIMEOUT;
+  }
   /* Mark off proof invalid BEFORE the enable write, including failed writes. */
   s_status.outputs_commanded_off = false;
   err = backend_power_on();
@@ -794,7 +798,7 @@ esp_err_t drv_pump_run(uint32_t duration_ms)
   }
   s_start_us = esp_timer_get_time();
   s_last_poll_us = s_start_us;
-  s_deadline_us = s_start_us + (int64_t)duration_ms * 1000;
+  s_deadline_us = deadline_us;
   s_status.state = DRV_PUMP_STARTING;
   s_status.last_error = ESP_OK;
   publish_status();
@@ -823,7 +827,7 @@ esp_err_t drv_pump_poll(void)
   }
   if (now >= s_deadline_us)
   {
-    return latch_fault(DRV_PUMP_FAULT_RUN_TIMEOUT, ESP_ERR_TIMEOUT);
+    return drv_pump_stop();
   }
   if (now < s_last_poll_us || now - s_last_poll_us >= (int64_t)s_config.feedback_timeout_ms * 1000)
   {
@@ -839,7 +843,7 @@ esp_err_t drv_pump_poll(void)
   now = esp_timer_get_time();
   if (now >= s_deadline_us)
   {
-    return latch_fault(DRV_PUMP_FAULT_RUN_TIMEOUT, ESP_ERR_TIMEOUT);
+    return drv_pump_stop();
   }
   if (s_status.state == DRV_PUMP_STARTING &&
     now - s_start_us >= (int64_t)s_config.power_settle_ms * 1000)
@@ -1014,7 +1018,6 @@ esp_err_t drv_pump_get_config(drv_pump_config_t *out)
     .allow_unverified_test = BOARD_POWER_BRINGUP_ENABLED,
     .power_settle_ms = BOARD_PUMP_POWER_SETTLE_MS,
     .feedback_timeout_ms = BOARD_PUMP_POLL_TIMEOUT_MS,
-    .max_run_ms = BOARD_PUMP_MAX_RUN_MS,
     /* Bring-up authorization does not set electrical qualification flags. */
     .auxiliary_pump_shared = true,
     .auxiliary_pump_allowed = BOARD_PUMP_AUXILIARY_ALLOWED,

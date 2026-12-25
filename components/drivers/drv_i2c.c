@@ -8,9 +8,9 @@
 #include "drv_tca9548a.h"
 #include "drv_i2c.h"
 #include "board_pressure.h"
-#include "board_i2c.h"
 #include "board_init.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -415,23 +415,6 @@ void drv_i2c_get_stats(drv_i2c_stats_t *out)
     *out = s_stats;
     portEXIT_CRITICAL(&s_stats_lock);
   }
-}
-
-/* Legacy APIs never receive a raw bus handle that could bypass mux locking. */
-/**
- * @brief 拒绝向上层暴露 S3 原始 I2C 总线句柄，清空输出并返回不支持。
- * @param[out] out 输出。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 调用前提及错误处理以当前实现和调用方约束为准。
- */
-esp_err_t board_i2c_get_bus(i2c_master_bus_handle_t *out)
-{
-  if (!out)
-  {
-    return ESP_ERR_INVALID_ARG;
-  }
-  *out = NULL;
-  return ESP_ERR_NOT_SUPPORTED;
 }
 
 /**

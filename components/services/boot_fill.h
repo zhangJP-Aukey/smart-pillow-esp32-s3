@@ -23,13 +23,7 @@ esp_err_t pillow_bag_pressures_get(pillow_pressure_frame_t *out, uint32_t max_ag
 /* Application pressures in Pa: skip >= target at boot/selection,
  * otherwise keep the current channel inflating until target + offset. */
 #define PILLOW_BOOT_FILL_TARGET_PA 3000
-#define PILLOW_BOOT_FILL_OFFSET_PA 500
-#define PILLOW_BOOT_FILL_STOP_PA (PILLOW_BOOT_FILL_TARGET_PA + PILLOW_BOOT_FILL_OFFSET_PA)
-
-/* C3 application sequencing defaults, not electrical safety qualifications.
- * Actual pump run is also bounded by its characterized maximum runtime. */
-/* 每路运行上限与本次用户要求一致，避免在服务层被截短为 50 s。 */
-#define PILLOW_BOOT_FILL_TIMEOUT_MS 60000
+/* 首帧等待独立于选通后的调压期限。 */
 #define PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS 5000
 #define PILLOW_BOOT_FILL_SETTLE_MS 300
 #define PILLOW_BOOT_FILL_POST_STOP_MS 1000

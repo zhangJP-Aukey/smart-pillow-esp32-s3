@@ -27,8 +27,6 @@
 #define BOARD_PUMP_POWER_SETTLE_MS 100U
 /* 联调软件轮询期限：超过 100 ms 未推进时进入故障关断。 */
 #define BOARD_PUMP_POLL_TIMEOUT_MS 100U
-/* 用户指定每路最多运行 60 s，包含供电等待；期限到达按故障处理。 */
-#define BOARD_PUMP_MAX_RUN_MS 60000U
 /* Boost_EN 同时驱动辅助泵；本次放行包含该共用输出。 */
 #define BOARD_PUMP_AUXILIARY_ALLOWED true
 
@@ -39,7 +37,6 @@
 #define DRV_PUMP_R_PWM_N_GPIO 47
 #define DRV_PUMP_BOOST_EN_GPIO 45
 #define DRV_PUMP_VRM_PWM_GPIO 11
-
 
 /* Pump electrical parameters are provided by this driver. Zero means not characterized,
  * never a request to select an assumed safe value. ADC limits are measured
@@ -58,15 +55,14 @@ typedef struct
   int adc_max_raw,
     current_trip_raw; /* adc_max_raw：ADC 最大 原始值；current_trip_raw：当前 触发 原始值。 */
   int temperature_valid_min_raw, temperature_valid_max_raw,
-    temperature_trip_raw;     /* temperature_valid_min_raw：温度 有效标志 最小
-                                 原始值；temperature_valid_max_raw：温度 有效标志 最大
-                                 原始值；temperature_trip_raw：温度 触发 原始值。 */
-  bool temperature_hot_above; /* temperature_hot_above：温度 hot above。 */
-  bool skip_adc_monitoring;   /* 仅供明确授权的联调：不初始化、采集或判断电流温度 ADC。 */
-  bool allow_unverified_test; /* 临时联调许可，允许候选硬件但不代表硬件已验证。 */
-  uint32_t power_settle_ms, feedback_timeout_ms,
-    max_run_ms; /* power_settle_ms：功率 稳定等待 毫秒；feedback_timeout_ms：反馈 超时
-                   毫秒；max_run_ms：最大 运行 毫秒。 */
+    temperature_trip_raw;       /* temperature_valid_min_raw：温度 有效标志 最小
+                                   原始值；temperature_valid_max_raw：温度 有效标志 最大
+                                   原始值；temperature_trip_raw：温度 触发 原始值。 */
+  bool temperature_hot_above;   /* temperature_hot_above：温度 hot above。 */
+  bool skip_adc_monitoring;     /* 仅供明确授权的联调：不初始化、采集或判断电流温度 ADC。 */
+  bool allow_unverified_test;   /* 临时联调许可，允许候选硬件但不代表硬件已验证。 */
+  uint32_t power_settle_ms;     /* 供电稳定时间，单位毫秒。 */
+  uint32_t feedback_timeout_ms; /* 反馈轮询期限，单位毫秒。 */
   bool timing_verified, adc_limits_verified,
     power_sequence_verified; /* timing_verified：时序 已验证；adc_limits_verified：ADC 限制集合
                                 已验证；power_sequence_verified：功率 序号 已验证。 */
@@ -92,7 +88,7 @@ typedef enum
   DRV_PUMP_FAULT_OVERTEMPERATURE = 1U << 1,
   DRV_PUMP_FAULT_FEEDBACK = 1U << 2,
   DRV_PUMP_FAULT_FEEDBACK_TIMEOUT = 1U << 3,
-  DRV_PUMP_FAULT_RUN_TIMEOUT = 1U << 4,
+  /* 位 4 保留，单路超时由调压所有者报告。 */
   DRV_PUMP_FAULT_BACKEND = 1U << 5,
   DRV_PUMP_FAULT_EXTERNAL = 1U << 6,
   DRV_PUMP_FAULT_INHIBITED = 1U << 7
@@ -129,11 +125,11 @@ typedef struct
 esp_err_t drv_pump_init(void);
 /**
  * @brief 校验所有者、期限及反馈，先关断旧输出再开启升压，记录运行期限并进入供电等待状态。
- * @param[in] duration_ms 持续时间 毫秒。
+ * @param[in] deadline_us 本路选通后确定的绝对截止时间，单位微秒。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t drv_pump_run(uint32_t duration_ms);
+esp_err_t drv_pump_run_until(int64_t deadline_us);
 /**
  * @brief 由资源所有者关闭泵后端输出，记录关断结果；未处于故障态时恢复停止状态。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。

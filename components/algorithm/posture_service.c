@@ -118,7 +118,7 @@ static bool s_ready;                                          /* 已有有效用
 
 static float s_prior_samples[SA_LIB_FRAMES][SA_N_ZONE]; /* 按轮保存原始八路校零压力。 */
 static unsigned s_prior_count;                          /* 当前连续可用组数。 */
-static bool s_prior_done; /* 本用户仰卧数据已由算法接受，不代表双姿态库就绪。 */
+static uint8_t s_prior_pose;                            /* 当前待采姿态，双姿态完成后置为未知。 */
 
 /**
  * @brief 采集期间遇到离枕、缺帧或气动干扰时清除未完成批次。
@@ -126,7 +126,7 @@ static bool s_prior_done; /* 本用户仰卧数据已由算法接受，不代表
  */
 static void reset_prior_batch(const char *reason)
 {
-  if (s_prior_count && !s_prior_done)
+  if (s_prior_count && s_prior_pose != SA_POSE_UNKNOWN)
   {
     ESP_LOGW("prior", "RESET count=%u reason=%s", s_prior_count, reason);
     s_prior_count = 0;
@@ -134,25 +134,20 @@ static void reset_prior_batch(const char *reason)
 }
 
 /**
- * @brief 仰卧测试只写入一批先验，保留实时识别窗口供随后翻身验证。
- * @param[in] frame 本轮完整有效的八路压力与加速度快照。
+ * @brief 仅在通用模型确认目标姿态后连续采样，双姿态建库完成再开放调压。
+ * @param[in] frame 本轮有效压力快照。
+ * @param[in] out 当前轮识别结果。
  */
-static void collect_supine_prior(const posture_frame_t *frame)
+static void collect_pose_prior(const posture_frame_t *frame, const sa_out_t *out)
 {
-  if (s_prior_done)
+  if (s_prior_pose == SA_POSE_UNKNOWN)
   {
     return;
   }
-  float load = 0.0f; /* 与算法占枕判断相同的八路总压差。 */
-  for (unsigned i = 0; i < SA_N_ZONE; ++i)
+  if (!sa_default_ctx.occupied || sa_default_ctx.occ_count || out->state != SA_ST_MONITOR ||
+    out->pose != s_prior_pose || sa_default_ctx.quiet_count < 2)
   {
-    load += frame->pa[i] - sa_default_ctx.initial_pa[i];
-  }
-  /* 从占枕候选首帧开始计数，避免另加占枕确认的等待时间。 */
-  if ((!sa_default_ctx.occupied && load <= sa_default_ctx.cfg.occ_on_pa) ||
-    load < sa_default_ctx.cfg.occ_off_pa)
-  {
-    reset_prior_batch("empty");
+    reset_prior_batch("pose_or_motion");
     return;
   }
   for (unsigned i = 0; i < SA_N_ZONE; ++i)
@@ -160,20 +155,20 @@ static void collect_supine_prior(const posture_frame_t *frame)
     s_prior_samples[s_prior_count][i] = frame->pa[i];
   }
   ++s_prior_count;
-  ESP_LOGI("prior", "round=%lu pose=supine count=%u/%u", (unsigned long)frame->round, s_prior_count,
-    (unsigned)SA_LIB_FRAMES);
+  ESP_LOGI("prior", "round=%lu pose=%s count=%u/%u", (unsigned long)frame->round,
+    sa_pose_name(s_prior_pose), s_prior_count, (unsigned)SA_LIB_FRAMES);
   if (s_prior_count < SA_LIB_FRAMES)
   {
     return;
   }
   const int rc = sa_set_pose_prior(
-    &sa_default_ctx, SA_POSE_UP, s_prior_samples, SA_LIB_FRAMES); /* 仰卧先验校验结果。 */
+    &sa_default_ctx, s_prior_pose, s_prior_samples, SA_LIB_FRAMES); /* 当前姿态先验校验结果。 */
   if (rc == SA_PRIOR_ERR_UNSTABLE)
   {
     /* 滑动一组后重试，避免仅因刚躺下的过渡帧而重新等待整批。 */
     --s_prior_count;
     memmove(s_prior_samples, s_prior_samples + 1, s_prior_count * sizeof(s_prior_samples[0]));
-    ESP_LOGW("prior", "UNSTABLE rc=%d 保持仰卧，下一组重新校验", rc);
+    ESP_LOGW("prior", "UNSTABLE rc=%d 保持当前姿态，下一组重新校验", rc);
     return;
   }
   if (rc != SA_OK)
@@ -182,11 +177,25 @@ static void collect_supine_prior(const posture_frame_t *frame)
     reset_prior_batch("rejected");
     return;
   }
-  s_prior_done = true;
+  s_prior_count = 0;
+  if (s_prior_pose == SA_POSE_UP)
+  {
+    s_prior_pose = SA_POSE_SIDE;
+    ESP_LOGI("prior", "SUPINE_DONE frames=%u 请翻身至侧卧并保持静止", (unsigned)SA_LIB_FRAMES);
+    return;
+  }
+  if (sa_default_ctx.lib_state != SA_LIB_READY)
+  {
+    ESP_LOGE("prior", "双姿态库未就绪，重新采集仰卧");
+    sa_clear_pose_priors(&sa_default_ctx);
+    s_prior_pose = SA_POSE_UP;
+    return;
+  }
+  s_prior_pose = SA_POSE_UNKNOWN;
+  sa_reset_window(&sa_default_ctx);
   sa_set_manual_hold(&sa_default_ctx, 0);
-  ESP_LOGI("prior",
-    "SUPINE_DONE count=%u rc=%d lib_state=%u model=fallback 仰卧采集完成，请翻身至侧卧验证",
-    s_prior_count, rc, (unsigned)sa_default_ctx.lib_state);
+  ESP_LOGI("prior", "SIDE_DONE frames=%u model=personal 双姿态建库完成，恢复自动调压",
+    (unsigned)SA_LIB_FRAMES);
 }
 
 /**
@@ -233,14 +242,14 @@ static bool prepare_user(void)
     return false;
   }
   s_prior_count = 0;
-  s_prior_done = false;
+  s_prior_pose = SA_POSE_UP;
   sa_set_manual_hold(&sa_default_ctx, 1);
   portENTER_CRITICAL(&s_request_lock);
   s_request = (posture_request_t){ 0 };
   portEXIT_CRITICAL(&s_request_lock);
   s_user = user;
   s_ready = true;
-  ESP_LOGI("posture", "%s supine capture, manual_hold=1", SA_ALGO_VERSION);
+  ESP_LOGI("posture", "%s manual_hold=1 请先仰卧并保持静止，完成后按提示侧卧", SA_ALGO_VERSION);
   return true;
 }
 #endif
@@ -366,7 +375,10 @@ static void process_posture_frame(void)
     sa_reset_window(&sa_default_ctx);
     return;
   }
-  collect_supine_prior(&frame);
+  if (air_epoch == frame.air_epoch)
+  {
+    collect_pose_prior(&frame, &out);
+  }
   /* 仅保留成功返回的调压建议，禁止将建议作为实际执行结果回写。 */
   if (out.need_adjust == 1)
   {

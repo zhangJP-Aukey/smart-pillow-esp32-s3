@@ -10,15 +10,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-/* 与 C3 host 保持相同的目标范围、容差及停机复测策略。 */
+/* 仅初测使用容差，动作截止后不复测。 */
 #define PILLOW_TARGET_MIN_PA 100
 #define PILLOW_TARGET_MAX_PA 10000
 #define PILLOW_TARGET_TOLERANCE_PA 100
-#define PILLOW_TARGET_SETTLE_MS 1000
+/* 全部调压入口共用选通时刻，等待稳定和启泵均占用本路时间。 */
 #define PILLOW_TARGET_TIMEOUT_MS 120000
-#define PILLOW_TARGET_FINE_PULSE_MS 100
-#define PILLOW_TARGET_COARSE_PULSE_MS 1000
-#define PILLOW_TARGET_FINE_RANGE_PA 1000
+#define PILLOW_TARGET_DEADLINE_US(selected_us) \
+  ((selected_us) + (int64_t)PILLOW_TARGET_TIMEOUT_MS * 1000)
 
 typedef enum
 {
@@ -63,7 +62,7 @@ esp_err_t pressure_target_bind_owner(void);
  * @brief 验证请求并预约结果容量，非阻塞投递至Core1，由所有者执行抢占及输出切换。
  * @param[in] request 单路或八路目标请求。
  * @return ESP_OK 已接收，其他值为参数错误、尚未就绪或队列满。
- * @note 可由三种通信任务调用，不操作泵阀。
+ * @note 三种通信来源共用板级通道范围；共享测压气路允许 G1～G8，不操作泵阀。
  */
 esp_err_t boot_fill_set_targets(const pressure_target_request_t *request);
 /**
@@ -82,7 +81,7 @@ bool boot_fill_take_result(pressure_target_result_t *result);
  */
 bool target_take_result(target_source_t source, pressure_target_result_t *result);
 /**
- * @brief 由唯一所有者处理抢占、充放气和停机复测，所有命令结束或异常都关闭泵阀。
+ * @brief 由唯一所有者处理抢占、连续充放气，所有命令结束或异常都关闭泵阀。
  * @return true表示目标命令已接管启动充气流程，false表示仍由原启动流程运行。
  * @note 由Core1周期调用，目标命令一旦接管不恢复上电自动充气。
  */

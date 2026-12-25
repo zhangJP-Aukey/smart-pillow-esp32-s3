@@ -63,9 +63,8 @@ void fault_mapping_poll(void)
   boot_fill_status_t boot; /* 无法定位通道的上电流程超时仍需保留。 */
   bool boot_timeout = boot_fill_get_status(&boot) == ESP_OK && boot.state == BOOT_FILL_FAULT &&
     boot.error == ESP_ERR_TIMEOUT &&
-    boot.channel >= PILLOW_PRESSURE_COUNT; /* 与泵运行超时共享设备级键。 */
-  fault_report_set(
-    REPORT_ACTION_TIMEOUT, 0, boot_timeout || (pump.faults & DRV_PUMP_FAULT_RUN_TIMEOUT) != 0);
+    boot.channel >= PILLOW_PRESSURE_COUNT; /* 无法定位时使用设备级键。 */
+  fault_report_set(REPORT_ACTION_TIMEOUT, 0, boot_timeout);
   fault_report_set(REPORT_PUMP_OVERCURRENT, 0, (pump.faults & DRV_PUMP_FAULT_OVERCURRENT) != 0);
   fault_report_set(REPORT_PUMP_FEEDBACK, 0,
     (pump.faults & (DRV_PUMP_FAULT_FEEDBACK | DRV_PUMP_FAULT_FEEDBACK_TIMEOUT)) != 0);
