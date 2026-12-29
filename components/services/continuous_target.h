@@ -19,17 +19,17 @@ typedef struct
 
 /* 用户指定初值，未实板标定。三列依次为目标压力、充气补偿、放气补偿，单位 Pa。 */
 static const board_target_offset_t s_board_target_offsets[] = {
-  { 100, 500, 500 },
-  { 1000, 500, 500 },
-  { 2000, 500, 500 },
-  { 3000, 500, 500 },
-  { 4000, 500, 500 },
-  { 5000, 500, 500 },
-  { 6000, 500, 500 },
-  { 7000, 500, 500 },
-  { 8000, 500, 500 },
-  { 9000, 500, 500 },
-  { 10000, 500, 500 },
+  { 100, 500, 800 },
+  { 1000, 500, 800 },
+  { 2000, 500, 800 },
+  { 3000, 500, 800 },
+  { 4000, 500, 800 },
+  { 5000, 500, 800 },
+  { 6000, 500, 800 },
+  { 7000, 500, 800 },
+  { 8000, 500, 800 },
+  { 9000, 500, 800 },
+  { 10000, 500, 800 },
 };
 #define BOARD_TARGET_OFFSET_COUNT \
   (sizeof(s_board_target_offsets) / sizeof(s_board_target_offsets[0]))
@@ -50,11 +50,11 @@ static inline bool target_in_range(int32_t target)
  * @param[in] pa 区间内的目标压力，单位 Pa。
  * @param[in] fill 充气为真，放气为假。
  * @return 当前方向的补偿量，单位 Pa。
- * 
- *             
- *              P-P₁
-C(P)=C₁+(C₂-C₁)─────
-               P₂-P₁
+ *
+ *
+ *                P-P₁
+  C(P)=C₁+(C₂-C₁)─────
+                  P₂-P₁
  */
 static inline int32_t offset_lerp(const board_target_offset_t *pair, int32_t pa, bool fill)
 {
@@ -120,14 +120,16 @@ static inline int32_t target_cutoff(int32_t target, bool fill)
 
 typedef enum
 {
-  RUN_SELECT,  /* 选通支路。 */
-  RUN_MEASURE, /* 等待初测。 */
-  RUN_FILL,    /* 连续充气。 */
-  RUN_VENT,    /* 连续自然泄气。 */
-  RUN_DONE,    /* 免调或到达截止值。 */
-  RUN_TIMEOUT, /* 单路超时。 */
-  RUN_STALE,   /* 数据无效。 */
-  RUN_FAULT    /* 执行器异常。 */
+  RUN_SELECT,      /* 选通支路。 */
+  RUN_MEASURE,     /* 等待初测。 */
+  RUN_FILL,        /* 连续充气。 */
+  RUN_VENT,        /* 单段自然泄气。 */
+  RUN_VENT_SETTLE, /* 保持支路并等待回稳。 */
+  RUN_VENT_CHECK,  /* 复核静态压力。 */
+  RUN_DONE,        /* 免调或到达截止值。 */
+  RUN_TIMEOUT,     /* 单路超时。 */
+  RUN_STALE,       /* 数据无效。 */
+  RUN_FAULT        /* 执行器异常。 */
 } target_run_state_t;
 
 typedef struct
@@ -139,7 +141,41 @@ typedef struct
   int32_t before;           /* 初测压力，单位 Pa。 */
   int32_t last;             /* 最后动态读数，单位 Pa。 */
   int32_t cutoff;           /* 动态截止压力，单位 Pa。 */
+  int64_t vent_due_us;      /* 本段关阀或复测时刻，单位微秒。 */
+  int32_t open_ms;          /* 本段计划泄气时间，单位 ms。 */
+  int32_t settle_ms;        /* 本段关泄气阀后的等待时间，单位毫秒。 */
+  int32_t check_pa;         /* 上次静态压力，单位 Pa。 */
 } target_run_t;
+
+/**
+ * @brief 按静态超压量查表选择单段放气时间。
+ * @param[in,out] run 当前气囊调压进度。
+ * @return 免放气、泄气状态或阀故障。
+ */
+static inline target_run_state_t target_vent_start(target_run_t *run)
+{
+  const int32_t excess = run->last - run->target; /* 超压量，单位 Pa。 */
+  run->open_ms = board_vent_open_ms(excess);
+  if (run->open_ms == 0)
+  {
+    return RUN_DONE;
+  }
+  /* 每次按开阀前静压分档，避免主干瞬降干扰下一次复测。 */
+  if (run->target <= BOARD_VENT_LOW_TARGET_PA)
+  {
+    run->settle_ms = excess <= BOARD_VENT_NEAR_PA ? BOARD_VENT_SLOW_MS : BOARD_VENT_NORMAL_MS;
+  }
+  else
+  {
+    run->settle_ms = excess <= BOARD_VENT_NEAR_PA ? BOARD_VENT_NORMAL_MS : BOARD_VENT_FAST_MS;
+  }
+  if (drv_valve_set_common(run->channel, DRV_VALVE_ROUTE_VENT, true) != ESP_OK)
+  {
+    return RUN_FAULT;
+  }
+  run->vent_due_us = esp_timer_get_time() + (int64_t)run->open_ms * 1000;
+  return RUN_VENT;
+}
 
 /**
  * @brief 由 Core 1 所有者推进单路连续调压。
@@ -181,7 +217,8 @@ static inline target_run_state_t target_run_poll(target_run_t *run, const drv_pu
   }
   if (run->state == RUN_SELECT)
   {
-    if (!target_in_range(run->target) || drv_valve_select_route(i, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
+    if (!target_in_range(run->target) ||
+      drv_valve_select_route(i, DRV_VALVE_ROUTE_INFLATE) != ESP_OK)
     {
       return RUN_FAULT;
     }
@@ -210,13 +247,53 @@ static inline target_run_state_t target_run_poll(target_run_t *run, const drv_pu
   {
     return RUN_TIMEOUT;
   }
-  if (fill || vent)
+  if (fill)
   {
-    if ((fill && pa >= run->cutoff) || (vent && pa <= run->cutoff))
+    if (pa >= run->cutoff)
     {
       return RUN_DONE;
     }
     return run->state;
+  }
+  if (vent)
+  {
+    /* 本段按时间关阀，主干瞬降不提前结束，保持支路选通以复测。 */
+    if (now < run->vent_due_us)
+    {
+      return RUN_VENT;
+    }
+    if (drv_valve_set_common(i, DRV_VALVE_ROUTE_VENT, false) != ESP_OK)
+    {
+      return RUN_FAULT;
+    }
+    run->vent_due_us = esp_timer_get_time() + (int64_t)run->settle_ms * 1000;
+    return RUN_VENT_SETTLE;
+  }
+  if (run->state == RUN_VENT_SETTLE || run->state == RUN_VENT_CHECK)
+  {
+    if (sample->acquired_us < run->vent_due_us)
+    {
+      return run->state;
+    }
+    const int32_t previous = run->check_pa;       /* 上次静态压力，单位 Pa。 */
+    const int32_t tol = PILLOW_VENT_TOLERANCE_PA; /* 两次放气复测各自的目标容差，单位 Pa。 */
+    run->check_pa = run->last;
+    run->vent_due_us = sample->acquired_us + (int64_t)BOARD_VENT_CHECK_MS * 1000;
+    /* 两份新样本需一致，偏低时只等待回升，沿用本路总期限。 */
+    if (run->state == RUN_VENT_SETTLE || pa > previous + PILLOW_TARGET_TOLERANCE_PA ||
+      pa < previous - PILLOW_TARGET_TOLERANCE_PA || pa < run->target - tol)
+    {
+      return RUN_VENT_CHECK;
+    }
+    if (pa > run->target + tol && previous > run->target + tol)
+    {
+      return target_vent_start(run);
+    }
+    if (pa <= run->target + tol && previous >= run->target - tol && previous <= run->target + tol)
+    {
+      return RUN_DONE;
+    }
+    return RUN_VENT_CHECK;
   }
   if (sample->acquired_us < run->start_us + (int64_t)BOARD_BAG_SETTLE_MS * 1000)
   {
@@ -228,9 +305,9 @@ static inline target_run_state_t target_run_poll(target_run_t *run, const drv_pu
   {
     return RUN_DONE;
   }
-  run->cutoff = target_cutoff(run->target, diff > 0);
   if (diff > 0)
   {
+    run->cutoff = target_cutoff(run->target, true);
     if (drv_valve_enable_fill_b(i) != ESP_OK ||
       drv_pump_run_until(PILLOW_TARGET_DEADLINE_US(run->start_us)) != ESP_OK)
     {
@@ -238,10 +315,6 @@ static inline target_run_state_t target_run_poll(target_run_t *run, const drv_pu
     }
     return RUN_FILL;
   }
-  if (drv_valve_set_common(i, DRV_VALVE_ROUTE_VENT, true) != ESP_OK)
-  {
-    return RUN_FAULT;
-  }
-  return RUN_VENT;
+  return target_vent_start(run);
 }
 #endif

@@ -665,7 +665,8 @@ static bool auto_adjust_poll(const drv_pump_status_t *pump)
       fail(ESP_ERR_INVALID_STATE, "auto close");
       return true;
     }
-    if (previous == RUN_FILL || previous == RUN_VENT)
+    if (previous == RUN_FILL || previous == RUN_VENT || previous == RUN_VENT_SETTLE ||
+      previous == RUN_VENT_CHECK)
     {
       /* 交接实际读数变化，不能用目标或建议值代替。 */
       s_delta[i] = s_auto_run.last - s_auto_run.before;
@@ -692,12 +693,25 @@ static bool auto_adjust_poll(const drv_pump_status_t *pump)
     {
       s_status.state = BOOT_FILL_VALVE_WAIT;
     }
+    else if (next == RUN_VENT_SETTLE || next == RUN_VENT_CHECK)
+    {
+      ESP_LOGI("AUTO", "G%u vent_state=%u pa=%ld", i + 1U, (unsigned)next, (long)s_auto_run.last);
+    }
     else
     {
       s_status.state = BOOT_FILL_ACTIVE;
-      ESP_LOGI("AUTO", "round=%lu G%u %s current=%ld target=%ld cutoff=%ld",
-        (unsigned long)s_auto.round, i + 1U, next == RUN_FILL ? "FILL" : "VENT",
-        (long)s_auto_run.before, (long)s_auto_run.target, (long)s_auto_run.cutoff);
+      if (next == RUN_VENT)
+      {
+        ESP_LOGI("AUTO", "round=%lu G%u VENT current=%ld target=%ld open_ms=%ld settle_ms=%ld",
+          (unsigned long)s_auto.round, i + 1U, (long)s_auto_run.last, (long)s_auto_run.target,
+          (long)s_auto_run.open_ms, (long)s_auto_run.settle_ms);
+      }
+      else
+      {
+        ESP_LOGI("AUTO", "round=%lu G%u FILL current=%ld target=%ld cutoff=%ld",
+          (unsigned long)s_auto.round, i + 1U, (long)s_auto_run.last, (long)s_auto_run.target,
+          (long)s_auto_run.cutoff);
+      }
     }
     publish();
   }
@@ -886,11 +900,6 @@ static void bag_poll(const drv_pump_status_t *pump)
     s_status.state = BOOT_FILL_VALVE_WAIT;
     s_next_us = s_selected_us + (int64_t)BOARD_BAG_SETTLE_MS * 1000;
     s_deadline_us = PILLOW_TARGET_DEADLINE_US(s_selected_us);
-    /* 暂停轮询日志，保留启动充气诊断。 */
-    if (!s_scanning)
-    {
-      ESP_LOGI("bag", "G%u SELECT measure only, pump=0 A=0 B=0 ZV01=0", i + 1);
-    }
     publish();
     return;
   }
@@ -1022,6 +1031,9 @@ static void bag_poll(const drv_pump_status_t *pump)
     }
     s_status.state = BOOT_FILL_ACTIVE;
     s_next_us = esp_timer_get_time();
+    /* 记录启泵成功时的控制命令，压力取本路启泵前的实测值。 */
+    ESP_LOGI("bag", "G%u FILL current=%ldPa target=%ldPa cutoff=%ldPa pump=1 A=0 B=1 ZV01=0",
+      i + 1U, (long)pa, (long)s_targets[i], (long)cutoff);
     publish();
   }
 }

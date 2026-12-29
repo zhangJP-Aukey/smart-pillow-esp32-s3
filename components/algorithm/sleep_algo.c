@@ -10140,8 +10140,7 @@ static int prior_is_stable(const sa_ctx_t *ctx, const float samples[][SA_N_ZONE]
       }
       if (hi - lo > ctx->cfg.prior_stable_pa)
       {
-        SA_DIAG(
-          "[SA][PRIOR] rc=-2 reason=pressure_range rows=%d..%d zone=G%d range_pa=%.2f limit_pa=%.2f\n",
+        SA_DIAG("[SA][PRIOR] rc=-2 reason=pressure_range rows=%d..%d zone=G%d range_pa=%.2f limit_pa=%.2f\n",
           st + 1, st + SA_WIN, z + 1, hi - lo, ctx->cfg.prior_stable_pa);
         return 0;
       }
@@ -10158,8 +10157,7 @@ int sa_set_pose_prior(sa_ctx_t *ctx, int pose, const float samples[][SA_N_ZONE],
   }
   if (sample_count != SA_LIB_FRAMES)
   {
-    SA_DIAG(
-      "[SA][PRIOR] rc=-1 reason=sample_count got=%d expected=%d\n", sample_count, SA_LIB_FRAMES);
+    SA_DIAG("[SA][PRIOR] rc=-1 reason=sample_count got=%d expected=%d\n", sample_count, SA_LIB_FRAMES);
     return SA_PRIOR_ERR_COUNT;
   }
   if (pose != SA_POSE_UP && pose != SA_POSE_SIDE)
@@ -10595,8 +10593,7 @@ static float window_max_range(sa_ctx_t *ctx, int n, int *zone)
     float lo = 1.0e30f, hi = -1.0e30f;
     for (int t = 0; t < use; ++t)
     {
-      const float d =
-        ctx->work.gbuf[t][i] - ctx->ring_init[(int)(ctx->ring_head + SA_RING - 1) % SA_RING][i];
+      const float d = ctx->work.gbuf[t][i] - ctx->ring_init[(int)(ctx->ring_head + SA_RING - 1) % SA_RING][i];
       if (d < lo)
       {
         lo = d;

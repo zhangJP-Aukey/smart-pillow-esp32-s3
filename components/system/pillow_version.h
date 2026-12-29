@@ -22,7 +22,7 @@
 /* 次版本号：兼容的功能新增。 */
 #define PILLOW_FW_VERSION_MINOR 0
 /* 修订版本号：兼容的问题修复。 */
-#define PILLOW_FW_VERSION_PATCH 1
+#define PILLOW_FW_VERSION_PATCH 2
 
 /* 将宏展开后的数字转换为字符串。 */
 #define PILLOW_VERSION_STRINGIFY_IMPL(value) #value

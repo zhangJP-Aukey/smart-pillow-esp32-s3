@@ -366,8 +366,7 @@ static void process_posture_frame(void)
     reset_prior_batch("air");
   }
   sa_out_t out; /* 本轮识别及调压建议。 */
-  int rc = sa_process(&sa_default_ctx, frame.pa, frame.accel_g, frame.imu_count,
-    air_epoch != frame.air_epoch, &out); /* 本轮识别结果。 */
+  int rc = sa_process(&sa_default_ctx, frame.pa, frame.accel_g, frame.imu_count, air_epoch != frame.air_epoch, &out); /* 本轮识别结果。 */
   if (rc != SA_OK)
   {
     reset_prior_batch("process");

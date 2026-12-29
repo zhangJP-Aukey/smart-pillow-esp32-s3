@@ -364,11 +364,22 @@ static void poll_shared_target(const drv_pump_status_t *pump)
     s_run.state = RUN_SELECT;
     return;
   }
-  if (s_run.state != next && (next == RUN_FILL || next == RUN_VENT))
+  if (s_run.state != next && next == RUN_VENT)
   {
-    ESP_LOGI("target", "id=%lu G%u %s current=%ld target=%ld cutoff=%ld",
-      (unsigned long)s_request.id, s_channel + 1U, next == RUN_FILL ? "FILL" : "VENT",
-      (long)s_run.before, (long)target, (long)s_run.cutoff);
+    ESP_LOGI("target", "id=%lu G%u VENT current=%ld target=%ld open_ms=%ld settle_ms=%ld",
+      (unsigned long)s_request.id, s_channel + 1U, (long)s_run.last, (long)target,
+      (long)s_run.open_ms, (long)s_run.settle_ms);
+  }
+  if (s_run.state != next && next == RUN_FILL)
+  {
+    ESP_LOGI("target", "id=%lu G%u FILL current=%ld target=%ld cutoff=%ld",
+      (unsigned long)s_request.id, s_channel + 1U,
+      (long)s_run.last, (long)target, (long)s_run.cutoff);
+  }
+  if (s_run.state != next && (next == RUN_VENT_SETTLE || next == RUN_VENT_CHECK))
+  {
+    ESP_LOGI("target", "id=%lu G%u %s pa=%ld", (unsigned long)s_request.id, s_channel + 1U,
+      next == RUN_VENT_SETTLE ? "VENT_SETTLE" : "VENT_CHECK", (long)s_run.last);
   }
   s_run.state = next;
 }

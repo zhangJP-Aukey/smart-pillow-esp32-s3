@@ -14,6 +14,7 @@
 #define PILLOW_TARGET_MIN_PA 100
 #define PILLOW_TARGET_MAX_PA 10000
 #define PILLOW_TARGET_TOLERANCE_PA 100
+#define PILLOW_VENT_TOLERANCE_PA 200 /* 仅放气后两次静态复测使用，单位 Pa。 */
 /* 全部调压入口共用选通时刻，等待稳定和启泵均占用本路时间。 */
 #define PILLOW_TARGET_TIMEOUT_MS 120000
 #define PILLOW_TARGET_DEADLINE_US(selected_us) \
