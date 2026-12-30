@@ -78,10 +78,12 @@ static atomic_uint session;                /* session：会话。 */
 static unsigned long tx_count, tx_enqueued, tx_failed,
   tx_skipped; /* tx_count：发送 数量；tx_enqueued：发送 enqueued；tx_failed：发送
                 失败标志；tx_skipped：发送 skipped。 */
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE
 static bool reporting = true;                                   /* reporting：报告。 */
 static uint16_t report_ms = 10000;                              /* report_ms：报告 毫秒。 */
 static int64_t next_report;                                     /* next_report：下次 报告。 */
 static portMUX_TYPE report_lock = portMUX_INITIALIZER_UNLOCKED; /* report_lock：报告 锁。 */
+#endif
 static fault_report_stream_t fault_stream; /* MQTT独立发送游标，由网络任务独占。 */
 static unsigned fault_session;             /* 网络任务上次同步的连接代次。 */
 
@@ -98,6 +100,47 @@ static uint8_t next_event_seq(void)
     next = 0x80;
   }
   return seq;
+}
+
+/**
+ * @brief 将协议故障码转换为串口日志名称。
+ * @param[in] code 故障码。
+ * @return 故障名称，未定义的故障返回 Unknown。
+ */
+static const char *mqtt_fault_name(uint16_t code)
+{
+  static const char *const names[] = { /* 按协议枚举索引，不依赖声明顺序。 */
+    [REPORT_PRESSURE_SENSOR] = "Pressure sensor error",
+    [REPORT_PRESSURE_STALE] = "Pressure data stale",
+    [REPORT_OVERPRESSURE] = "Overpressure",
+    [REPORT_ACTION_TIMEOUT] = "Adjustment timeout",
+    [REPORT_PUMP] = "Pump error",
+    [REPORT_VALVE] = "Valve error",
+    [REPORT_STORAGE] = "Storage error",
+    [REPORT_PUMP_HOT] = "Pump overtemperature",
+    [REPORT_VALVE_HOT] = "Valve overtemperature",
+    [REPORT_PUMP_NTC_OPEN] = "Pump NTC open",
+    [REPORT_PUMP_NTC_SHORT] = "Pump NTC short",
+    [REPORT_VALVE_NTC_OPEN] = "Valve NTC open",
+    [REPORT_VALVE_NTC_SHORT] = "Valve NTC short",
+    [REPORT_PUMP_TEMP_RANGE] = "Pump temperature out of range",
+    [REPORT_VALVE_TEMP_RANGE] = "Valve temperature out of range",
+    [REPORT_PUMP_OVERCURRENT] = "Pump overcurrent",
+    [REPORT_VALVE_OVERCURRENT] = "Valve overcurrent",
+    [REPORT_PUMP_CURRENT_INVALID] = "Invalid pump current",
+    [REPORT_VALVE_CURRENT_INVALID] = "Invalid valve current",
+    [REPORT_PUMP_TEMP_INVALID] = "Invalid pump temperature",
+    [REPORT_VALVE_TEMP_INVALID] = "Invalid valve temperature",
+    [REPORT_IMU] = "IMU error",
+    [REPORT_NOT_READY] = "Actuator not ready or inhibited",
+    [REPORT_QUEUE_OVERFLOW] = "Queue overflow",
+    [REPORT_PUMP_FEEDBACK] = "Pump feedback error or timeout"
+  };
+  if (code >= sizeof(names) / sizeof(names[0]) || !names[code])
+  {
+    return "Unknown";
+  }
+  return names[code];
 }
 
 /**
@@ -136,6 +179,7 @@ static int send_frame(uint8_t seq, uint8_t cmd, const uint8_t *data, size_t leng
   }; /* 每次发布只包含一条完整帧。 */
   if (!pillow_protocol_ble_v2_encode(&part, frame, sizeof(frame)))
   {
+    ESP_LOGE(TAG, "TX encode failed cmd=0x%02X seq=%u data_len=%zu", cmd, seq, length);
     return -1;
   }
   int id = esp_mqtt_client_enqueue(client, up_topic, (const char *)frame,
@@ -143,16 +187,27 @@ static int send_frame(uint8_t seq, uint8_t cmd, const uint8_t *data, size_t leng
   ++tx_count;
   if (id >= 0)
   {
-    ++tx_enqueued; /* QoS 0 success is message id 0. */
+    ++tx_enqueued;
+    if (cmd == PILLOW_WIRE_CMD_FAULT_EVENT && length == PILLOW_WIRE_FAULT_EVENT_BYTES)
+    {
+      uint16_t code = ((uint16_t)data[0] << 8) | data[1]; /* 故障码高字节在前。 */
+      ESP_LOGI(TAG, "TX cmd=0x%02X len=%zu id=%d FAULT code=0x%04X CH=%u %s %s", cmd,
+        length + PILLOW_BLE_V2_OVERHEAD, id, code, data[2], data[3] ? "ACTIVE" : "RECOVERED",
+        mqtt_fault_name(code));
+    }
+    else
+    {
+      ESP_LOGI(TAG, "TX cmd=0x%02X len=%zu id=%d", cmd, length + PILLOW_BLE_V2_OVERHEAD, id);
+    }
   }
   else
   {
     ++tx_failed;
+    ESP_LOGE(TAG,
+      "[MQTT TX] enqueue failed connected=%d topic=%s payload_len=%zu cmd=0x%02X qos=%d retain=%d store=%d outbox=%d api_ret=%d attempt=%lu enqueue_ok=%lu enqueue_fail=%lu",
+      connected, up_topic, length + PILLOW_BLE_V2_OVERHEAD, cmd, qos, retain, store, outbox, id,
+      tx_count, tx_enqueued, tx_failed);
   }
-  ESP_LOGI(TAG,
-    "[MQTT TX] connected=%d topic=%s payload_len=%zu cmd=0x%02X qos=%d retain=%d store=%d outbox=%d api_ret=%d attempt=%lu enqueue_ok=%lu enqueue_fail=%lu (generated; network delivery/business result unconfirmed)",
-    connected, up_topic, length + PILLOW_BLE_V2_OVERHEAD, cmd, qos, retain, store, outbox, id,
-    tx_count, tx_enqueued, tx_failed);
   return id;
 }
 
@@ -325,11 +380,13 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     atomic_store(&mqtt_state, PILLOW_WIRE_NETWORK_CONNECTING);
     xEventGroupSetBits(events, MQTT_UP);
     atomic_store(&sub_id, esp_mqtt_client_subscribe(e->client, down_topic, 1));
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE
     portENTER_CRITICAL(&report_lock);
     reporting = true;
     report_ms = 10000;
     next_report = esp_timer_get_time() + (int64_t)report_ms * 1000;
     portEXIT_CRITICAL(&report_lock);
+#endif
     ESP_LOGI(TAG, "Broker connected; subscribing %s", down_topic);
     break;
   case MQTT_EVENT_SUBSCRIBED:
@@ -347,7 +404,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
     break;
   case MQTT_EVENT_PUBLISHED:
-    ESP_LOGI(TAG, "Broker PUBACK id=%d (not business success)", e->msg_id);
+    ESP_LOGI(TAG, "PUBACK id=%d", e->msg_id);
     atomic_store(&published_id, e->msg_id);
     xEventGroupSetBits(events, PUB_ACK);
     break;
@@ -576,10 +633,6 @@ static esp_err_t connect_network(const network_t *n)
     atomic_store(&wifi_state, PILLOW_WIRE_NETWORK_FAILED);
     return ESP_ERR_TIMEOUT;
   }
-#if PILLOW_OTA_BOOT_TEST
-  /* OTA测试仅需Wi-Fi，不建立MQTT连接，也不保存测试凭据。 */
-  return ESP_OK;
-#endif
   esp_mqtt_client_config_t cfg = {
     .broker.address.hostname = n->server,
     .broker.address.port = n->port,
@@ -651,16 +704,6 @@ static bool wait_published(int message_id)
 static void reconfigure(const job_t *job)
 {
   const uint8_t seq = job->seq; /* 切换网络前后保持同一请求编号。 */
-#if PILLOW_OTA_BOOT_TEST
-  /* 测试期间禁止外部配网抢占指定路由器，也不进入NVS保存分支。 */
-  if (job->from_mqtt)
-  {
-    result(
-      seq, PILLOW_WIRE_CMD_SET_NETWORK, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_BUSY, NULL, 0);
-  }
-  xSemaphoreGive(config_slot);
-  return;
-#endif
   /* For MQTT changes preserve the old connection until accepted is PUBACKed. */
   if (job->from_mqtt)
   {
@@ -781,6 +824,7 @@ static void mqtt_network(uint16_t conn, uint8_t seq, const pillow_ble_command_t 
   }
 }
 
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE
 /**
  * @brief 更新 MQTT 上报周期。
  * @param[in] command 已解析参数。
@@ -794,6 +838,7 @@ static void mqtt_report(const pillow_ble_command_t *command)
   next_report = esp_timer_get_time() + (int64_t)report_ms * 1000;
   portEXIT_CRITICAL(&report_lock);
 }
+#endif
 
 /**
  * @brief 校验并提交云端升级。
@@ -868,6 +913,15 @@ static void process_frame(const job_t *job)
     return;
   }
   ESP_LOGI(TAG, "RX cmd=%02X parse=ok", cmd);
+#if !PILLOW_MQTT_PRESSURE_REPORT_ENABLE
+  /* 禁止云端读取实时压力或重开周期上报，保留调压、停止及故障事件。 */
+  if (cmd == PILLOW_WIRE_CMD_QUERY_PRESSURE || cmd == PILLOW_WIRE_CMD_SET_REPORTING)
+  {
+    send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
+    result(seq, cmd, PILLOW_WIRE_STAGE_FAILED, PILLOW_WIRE_RESULT_UNSUPPORTED, NULL, 0);
+    return;
+  }
+#endif
   if (cmd != PILLOW_WIRE_CMD_OTA_START && !is_query(cmd) && cmd != PILLOW_WIRE_CMD_SET_REPORTING &&
     (xEventGroupGetBits(events) & BLE_PRIORITY))
   {
@@ -881,7 +935,9 @@ static void process_frame(const job_t *job)
     .seq = seq,
     .send = mqtt_reply,
     .network = mqtt_network,
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE
     .report = mqtt_report,
+#endif
     .ota = mqtt_upgrade }; /* MQTT 回包路径。 */
   pillow_command_execute(&link, &command);
 }
@@ -895,18 +951,6 @@ static void process_frame(const job_t *job)
 static void worker(void *arg)
 {
   (void)arg;
-#if PILLOW_OTA_BOOT_TEST
-  /* 仍由原网络任务独占Wi-Fi配置；必须等BLE真正启动广播后再连接。 */
-  while (!pillow_ota_test_ble_ready())
-  {
-    vTaskDelay(pdMS_TO_TICKS(100));
-  }
-  network_t test_network = { 0 }; /* RAM中的临时Wi-Fi配置，不读取或覆盖NVS。 */
-  strcpy(test_network.ssid, PILLOW_OTA_TEST_WIFI_SSID);
-  strcpy(test_network.password, PILLOW_OTA_TEST_WIFI_PASSWORD);
-  esp_err_t test_err = connect_network(&test_network); /* 原网络所有者执行连接。 */
-  ESP_LOGI(TAG, "OTA test Wi-Fi startup: %s", esp_err_to_name(test_err));
-#else
   if (store_network(&active, false) == ESP_OK && valid_network(&active))
   {
     have_active = true;
@@ -920,7 +964,6 @@ static void worker(void *arg)
   {
     ESP_LOGI(TAG, "No saved network; waiting for BLE CMD 0x05");
   }
-#endif
   job_t job; /* job：作业。 */
   for (;;)
   {
@@ -962,12 +1005,13 @@ static void worker(void *arg)
     {
       continue;
     }
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE
     /* 周期压力优先走 MQTT，蓝牙优先标志仍用于下行指令仲裁。 */
     {
       int64_t now = esp_timer_get_time(); /* 单调时钟，单位微秒。 */
       portENTER_CRITICAL(&report_lock);
       /* 编译开关优先于云端的周期设置。 */
-      bool due = PILLOW_MQTT_PRESSURE_REPORT_ENABLE && reporting && now >= next_report;
+      bool due = reporting && now >= next_report; /* 周期上报是否到期。 */
       if (due)
       {
         next_report = now + (int64_t)report_ms * 1000;
@@ -979,6 +1023,7 @@ static void worker(void *arg)
         send_frame(next_event_seq(), PILLOW_WIRE_CMD_PRESSURE, status, sizeof(status));
       }
     }
+#endif
     for (unsigned i = 0; i < 8; ++i)
     {
       fault_report_stream_t pending = fault_stream; /* 仅入队成功才提交游标。 */
@@ -1068,13 +1113,6 @@ esp_err_t pillow_mqtt_init(void)
 esp_err_t pillow_mqtt_configure(
   const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done)
 {
-#if PILLOW_OTA_BOOT_TEST
-  /* 测试入口独占网络，不接受APP覆盖RAM中的测试配网。 */
-  (void)command;
-  (void)token;
-  (void)done;
-  return ESP_ERR_INVALID_STATE;
-#endif
   if (!command || command->cmd != PILLOW_WIRE_CMD_SET_NETWORK || !valid_network(&command->network))
   {
     return ESP_ERR_INVALID_ARG;

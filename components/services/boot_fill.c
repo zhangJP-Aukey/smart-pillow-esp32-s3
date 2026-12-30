@@ -16,6 +16,7 @@
 #include "pressure_target.h"
 #include "continuous_target.h"
 #include "drv_pump.h"
+#include "adc_service.h"
 #include "drv_valve.h"
 #include "board_pressure.h"
 #include "sensor_service.h"
@@ -293,9 +294,9 @@ esp_err_t boot_fill_init(void)
   if (config.allow_unverified_test)
   {
     ESP_LOGW("boot_fill",
-      "BRINGUP: unverified pump/valve enabled; PWM=%luHz deadtime=%luns ADC_skip=%d settle=%lums; Boost_EN also enables auxiliary pump",
+      "BRINGUP: unverified pump/valve enabled; PWM=%luHz deadtime=%luns settle=%lums; Boost_EN also enables auxiliary pump",
       (unsigned long)config.frequency_hz, (unsigned long)config.deadtime_ns,
-      config.skip_adc_monitoring, (unsigned long)config.power_settle_ms);
+      (unsigned long)config.power_settle_ms);
   }
   err = stop_outputs();
   if (err != ESP_OK)
@@ -1338,6 +1339,78 @@ static bool target_takeover_poll(void)
 }
 
 /**
+ * @brief 在所有调压和切阀动作之前检查温度许可。
+ * @return true 表示本轮必须保持关断。
+ * @note 过温时放弃旧选路和调压，恢复后从首路重新采集。
+ */
+static bool temperature_interlock(void)
+{
+  static bool blocked; /* 温度联锁期间禁止重新选路。 */
+  if (!adc_service_temperature_allowed())
+  {
+    if (!blocked || s_status.shutdown_error != ESP_OK)
+    {
+      esp_err_t err = stop_outputs(); /* 优先关断，再清理命令。 */
+      if (err != ESP_OK)
+      {
+        fail(err, "temperature shutdown");
+      }
+    }
+    pressure_target_cancel_for_temperature();
+    if (!blocked)
+    {
+      blocked = true;
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
+      s_host_session = 0;
+      s_upload.valid_mask = 0;
+      portENTER_CRITICAL(&s_lock);
+      s_bags.valid_mask = 0;
+      portEXIT_CRITICAL(&s_lock);
+#ifdef PILLOW_ENABLE_ALGORITHM
+      posture_adjust_abort();
+      s_phase = AUTO_IDLE;
+      s_switch_pending = false;
+      s_capture_cut = false;
+      s_trace_active = false;
+      s_manual_takeover = true;
+      s_scan_start_us = 0;
+      s_round_mask = 0;
+      ++s_round.air_epoch;
+#endif
+#endif
+      if (s_status.state != BOOT_FILL_FAULT && s_status.state != BOOT_FILL_INHIBITED &&
+        s_status.state != BOOT_FILL_WAIT && s_status.state != BOOT_FILL_UNINITIALIZED)
+      {
+        s_status.state = BOOT_FILL_DONE;
+      }
+      publish();
+      ESP_LOGW("boot_fill", "temperature interlock: pump and valves disabled");
+    }
+    return true;
+  }
+  if (blocked)
+  {
+    blocked = false;
+    pressure_target_cancel_for_temperature();
+    if (s_status.state == BOOT_FILL_WAIT)
+    {
+      s_deadline_us = esp_timer_get_time() + (int64_t)PILLOW_BOOT_FILL_STARTUP_TIMEOUT_MS * 1000;
+    }
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
+    else if (s_status.state == BOOT_FILL_DONE)
+    {
+      s_scanning = true;
+      s_status.channel = 0;
+      s_status.state = BOOT_FILL_SELECT;
+      publish();
+    }
+#endif
+    ESP_LOGI("boot_fill", "temperature interlock released");
+  }
+  return false;
+}
+
+/**
  * @brief 处理维护、目标接管和安全检查，按硬件配置分发测压控制。
  * @return 无返回值。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
@@ -1354,6 +1427,10 @@ void boot_fill_poll(void)
     return;
   }
   const int64_t now = esp_timer_get_time(); /* 本轮调度时间，单位微秒。 */
+  if (temperature_interlock())
+  {
+    return;
+  }
   if (target_takeover_poll())
   {
     return;

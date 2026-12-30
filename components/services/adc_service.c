@@ -9,10 +9,54 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "fault_report.h"
+#include <stdatomic.h>
+
+static atomic_bool s_allowed; /* 初始未获温度许可，由采集任务发布。 */
+static bool s_pump_hot;       /* 泵过温锁存。 */
+static bool s_valve_hot;      /* 阀过温锁存。 */
+
+/**
+ * @brief 读取温度联锁许可，供执行器所有者检查。
+ * @return 允许启动或继续运行时返回 true。
+ */
+bool adc_service_temperature_allowed(void)
+{
+  return atomic_load(&s_allowed);
+}
+
+/**
+ * @brief 任一路过温即闭锁，两路同时有效且均降至恢复温度才解锁。
+ * @param[in] snapshot 本轮公共采集结果。
+ * @return 无返回值。
+ * @note 温度无效时禁止输出，不能清除过温记录。
+ */
+static void update_temperature(const drv_adc_snapshot_t *snapshot)
+{
+  const drv_adc_sample_t *pump = &snapshot->channel[DRV_ADC_PUMP_TEMP]; /* 泵温。 */
+  const drv_adc_sample_t *valve = &snapshot->channel[DRV_ADC_SOL_TEMP]; /* 阀温。 */
+  bool valid = pump->value_valid && valve->value_valid;                 /* 两路均完成有效换算。 */
+  if (pump->value_valid && pump->temperature_c >= BOARD_ADC_TEMP_STOP_C)
+  {
+    s_pump_hot = true;
+  }
+  if (valve->value_valid && valve->temperature_c >= BOARD_ADC_TEMP_STOP_C)
+  {
+    s_valve_hot = true;
+  }
+  if (valid && pump->temperature_c <= BOARD_ADC_TEMP_RESTART_C &&
+    valve->temperature_c <= BOARD_ADC_TEMP_RESTART_C)
+  {
+    s_pump_hot = false;
+    s_valve_hot = false;
+  }
+  atomic_store(&s_allowed, valid && !s_pump_hot && !s_valve_hot);
+}
 
 static int64_t s_retry_us, s_log_us; /* 初始化重试及日志输出期限。 */
 static bool s_ready;                 /* ADC资源配置就绪，校准有效性按每通道判断。 */
+#if 0
 static const char *s_names[DRV_ADC_COUNT] = { "Pump_ADC", "Temp_P_ADC", "SOL_ADC", "Temp_SOL_ADC" }; /* 对应原理图信号名。 */
+#endif
 
 /**
  * @brief 将本轮ADC诊断映射为协议故障，失败样本不清除既有电气症状。
@@ -61,7 +105,7 @@ static void report_adc(unsigned channel, const drv_adc_sample_t *sample)
     range_code, 0, !open && !shorted && ((sample->faults & DRV_ADC_FAULT_RANGE) != 0));
   if (sample->value_valid)
   {
-    fault_report_set(hot_code, 0, (sample->faults & DRV_ADC_FAULT_OVERTEMP) != 0);
+    fault_report_set(hot_code, 0, pump ? s_pump_hot : s_valve_hot);
   }
 }
 
@@ -92,7 +136,7 @@ esp_err_t adc_service_init(void)
 /**
  * @brief 初始化并采集四路结果，每10秒输出本轮平均值及故障位。
  * @return 无返回值。
- * @note 未校准/故障值通过有效位及错误明确标识，不触发功率控制。
+ * @note 发布温度许可，由泵阀所有者负责关断。
  */
 void adc_service_poll(void)
 {
@@ -112,6 +156,7 @@ void adc_service_poll(void)
   }
   drv_adc_snapshot_t snapshot; /* 本轮四通道快照。 */
   (void)drv_adc_read_all(&snapshot);
+  update_temperature(&snapshot);
   for (unsigned i = 0; i < DRV_ADC_COUNT; ++i)
   {
     report_adc(i, &snapshot.channel[i]);
@@ -121,7 +166,7 @@ void adc_service_poll(void)
     return;
   }
   s_log_us = now + (int64_t)BOARD_ADC_LOG_PERIOD_MS * 1000;
-  
+
 #if 0
   for (unsigned i = 0; i < DRV_ADC_COUNT; ++i)
   {

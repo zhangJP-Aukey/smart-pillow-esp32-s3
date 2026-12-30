@@ -126,12 +126,7 @@ static void convert(drv_adc_channel_t channel, drv_adc_sample_t *out)
       return;
     }
     out->value_valid = true;
-    float limit = BOARD_ADC_PUMP_TEMP_LIMIT_C; /* 当前通道候选温度阈值。 */
-    if (channel == DRV_ADC_SOL_TEMP)
-    {
-      limit = BOARD_ADC_SOL_TEMP_LIMIT_C;
-    }
-    if (out->temperature_c >= limit)
+    if (out->temperature_c >= BOARD_ADC_TEMP_STOP_C)
     {
       out->faults |= DRV_ADC_FAULT_OVERTEMP;
     }

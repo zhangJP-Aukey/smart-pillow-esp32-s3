@@ -13,6 +13,12 @@
 /* Restore encrypted BLE business transport after the temporary link diagnosis. */
 #define PILLOW_BLE_SECURITY_ENABLED 1
 
+/* 调试开关：1 允许当前对端替换旧绑定，0 拒绝重复配对。量产建议关闭。 */
+#define PILLOW_BLE_AUTO_REPAIR_ENABLED 1
+#if PILLOW_BLE_AUTO_REPAIR_ENABLED != 0 && PILLOW_BLE_AUTO_REPAIR_ENABLED != 1
+#error "PILLOW_BLE_AUTO_REPAIR_ENABLED must be 0 or 1"
+#endif
+
 /* All APIs must run on the NimBLE host task. Local UI must enqueue work there. */
 typedef enum
 {

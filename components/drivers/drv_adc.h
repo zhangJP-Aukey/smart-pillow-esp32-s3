@@ -59,11 +59,11 @@
 #define BOARD_ADC_NTC_OPEN_MV 50
 #define BOARD_ADC_NTC_OPEN_RAW 16
 #define BOARD_ADC_NTC_SHORT_MV 3000
-/* 临时温度诊断范围及报警阈值，不据此改变泵阀关断策略。 */
+/* 温度换算范围及泵阀联锁阈值，实板标定待验证。 */
 #define BOARD_ADC_NTC_MIN_C 0.0f
 #define BOARD_ADC_NTC_MAX_C 80.0f
-#define BOARD_ADC_PUMP_TEMP_LIMIT_C 60.0f
-#define BOARD_ADC_SOL_TEMP_LIMIT_C 60.0f
+#define BOARD_ADC_TEMP_STOP_C 60.0f
+#define BOARD_ADC_TEMP_RESTART_C 55.0f
 /* 只说明ADC换算及阈值尚未实机验证，不改变板卡资格。 */
 #define BOARD_ADC_PARAMETERS_VERIFIED false
 

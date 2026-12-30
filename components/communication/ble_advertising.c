@@ -22,6 +22,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
+#include "host/ble_store.h"
 #include "host/ble_att.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
@@ -81,9 +82,6 @@ static void advertise(void)
     return;
   }
   ESP_LOGI(TAG, "Connectable advertising started: name=%s interval=100..150 ms", s_name);
-#if PILLOW_OTA_BOOT_TEST
-  pillow_ota_test_ble_started();
-#endif
 }
 
 /**
@@ -100,9 +98,29 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 #if PILLOW_BLE_SECURITY_ENABLED
   if (event->type == BLE_GAP_EVENT_REPEAT_PAIRING)
   {
+#if PILLOW_BLE_AUTO_REPAIR_ENABLED
+    /* 仅删除本次连接对应的身份记录，失败时保留拒绝策略。 */
+    uint16_t conn = event->repeat_pairing.conn_handle; /* 发起重复配对的连接。 */
+    struct ble_gap_conn_desc desc;                     /* 当前连接的对端身份信息。 */
+    int rc = ble_gap_conn_find(conn, &desc);           /* 查找连接及删除绑定的结果。 */
+    if (rc != 0)
+    {
+      ESP_LOGW(TAG, "Repeat pairing: lookup failed conn=%u rc=%d", conn, rc);
+      return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    }
+    rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+    if (rc != 0)
+    {
+      ESP_LOGW(TAG, "Repeat pairing: bond removal failed conn=%u rc=%d", conn, rc);
+      return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    }
+    ESP_LOGW(TAG, "Repeat pairing: old bond removed, retrying conn=%u", conn);
+    return BLE_GAP_REPEAT_PAIRING_RETRY;
+#else
     ESP_LOGW(TAG, "Repeat pairing refused: conn=%u; local bond removal required",
       event->repeat_pairing.conn_handle);
     return BLE_GAP_REPEAT_PAIRING_IGNORE;
+#endif
   }
 #endif
   switch (event->type)

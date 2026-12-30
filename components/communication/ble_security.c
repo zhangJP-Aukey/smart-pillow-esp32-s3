@@ -370,9 +370,24 @@ void pillow_ble_security_event(struct ble_gap_event *event)
 #endif
 }
 
+/*
+pillow_ble_security_forget_peer() 和 pillow_ble_security_clear_bonds() 如何区分使用？
+
+这两个函数的主要区别是删除指定一台手机，还是删除全部手机。
+| 对比项目 | forget_peer() | clear_bonds() |
+|---|---|---|
+| 删除范围 | 指定一个绑定设备 | 全部 BLE 绑定记录 |
+| 是否需要参数 | 需要手机身份地址 | 不需要 |
+| 是否影响其他手机 | 不影响 | 全部影响 |
+| 底层调用 | ble_gap_unpair() | ble_store_clear() |
+| 是否清除 Wi-Fi 配置 | 否 | 否 |
+| 是否清除 MQTT 配置 | 否 | 否 |
+| 是否清除用户资料 | 否 | 否 |
+| 是否要求 BLE 断开 | 是 | 是 |
+*/
 /**
  * @brief 删除指定对端的绑定记录，执行本地解除绑定操作。
- * @param[in] identity identity。
+ * @param[in] identity identity。  --这里传入的 identity 是对端的 BLE 身份地址
  * @return 返回 int 类型的计算或查询结果，具体取值见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */

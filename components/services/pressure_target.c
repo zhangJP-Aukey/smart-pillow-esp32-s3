@@ -594,11 +594,12 @@ bool pressure_target_poll(void)
 }
 
 /**
- * @brief Terminate targets without introducing another actuator owner.
+ * @brief 终止当前及排队目标，返回输出错误。
+ * @param[in] hold 是否保持接管状态。
  * @return None.
  * @note Reserved result slots remain valid until consumed by the UART task.
  */
-void pressure_target_cancel_for_maintenance(void)
+static void cancel_targets(bool hold)
 {
   if (!s_owner || xTaskGetCurrentTaskHandle() != s_owner)
   {
@@ -617,6 +618,24 @@ void pressure_target_cancel_for_maintenance(void)
     }
     report("OUTPUT_ERROR");
   }
-  s_taken = true;
+  s_taken = hold;
   publish_state(-1);
+}
+
+/**
+ * @brief 维护期间终止调压并保持接管。
+ * @return 无返回值。
+ */
+void pressure_target_cancel_for_maintenance(void)
+{
+  cancel_targets(true);
+}
+
+/**
+ * @brief 温度联锁终止调压，释放接管以便降温后重新测压。
+ * @return 无返回值。
+ */
+void pressure_target_cancel_for_temperature(void)
+{
+  cancel_targets(false);
 }

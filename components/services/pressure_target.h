@@ -100,3 +100,10 @@ int pressure_target_sampling_state(void);
  * @note Core1 owner only; boot_fill maintenance branch performs shutdown.
  */
 void pressure_target_cancel_for_maintenance(void);
+
+/**
+ * @brief 温度联锁期间取消全部目标，禁止旧目标在降温后继续执行。
+ * @return 无返回值。
+ * @note 仅由执行器所有者调用。
+ */
+void pressure_target_cancel_for_temperature(void);

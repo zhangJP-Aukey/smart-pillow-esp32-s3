@@ -12,7 +12,7 @@
 /* MQTT transport switch: 1 = enabled, 0 = disabled. */
 #define PILLOW_MQTT_ENABLED 1
 
-/* MQTT 周期压力上报，1 开启，0 关闭。主动查询及其他事件保持原协议。 */
+/* MQTT 实时压力查询及周期上报开关，0 禁用，1 开启。调压和故障事件独立。 */
 #define PILLOW_MQTT_PRESSURE_REPORT_ENABLE 0
 #if PILLOW_MQTT_PRESSURE_REPORT_ENABLE != 0 && PILLOW_MQTT_PRESSURE_REPORT_ENABLE != 1
 #error "PILLOW_MQTT_PRESSURE_REPORT_ENABLE must be 0 or 1"

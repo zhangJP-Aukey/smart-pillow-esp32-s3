@@ -8,6 +8,7 @@
 
 #if BOARD_PUMP_SWEEP_ENABLED
 #include "drv_adc.h"
+#include "adc_service.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -15,7 +16,8 @@
 
 #define TAG "pump_sweep"
 
-_Static_assert(BOARD_PUMP_RESOLUTION_HZ == 10000000U && BOARD_PUMP_DEADTIME_NS == 2000U, "检查扫频分辨率和死区");
+_Static_assert(
+  BOARD_PUMP_RESOLUTION_HZ == 10000000U && BOARD_PUMP_DEADTIME_NS == 2000U, "检查扫频分辨率和死区");
 
 /**
  * @brief 等待升压后计时，采集单档电流并关断。
@@ -34,11 +36,28 @@ static esp_err_t measure_point(float *mean, float *actual)
   drv_adc_sample_t sample;                             /* 滤波后的电流采样。 */
   const int64_t dwell = BOARD_SWEEP_DWELL_MS * 1000LL; /* 单档运行时间。 */
   const int64_t margin =
-    (BOARD_PUMP_POWER_SETTLE_MS + BOARD_PUMP_POLL_TIMEOUT_MS) * 1000LL;      /* 启动余量。 */
+    (BOARD_PUMP_POWER_SETTLE_MS + BOARD_PUMP_POLL_TIMEOUT_MS) * 1000LL; /* 启动余量。 */
+  /* 独立测试没有后台采集任务，由扫频所有者同步推进公共采集。 */
+  adc_service_poll();
+  while (!adc_service_temperature_allowed())
+  {
+    vTaskDelay(pdMS_TO_TICKS(BOARD_SWEEP_SAMPLE_MS));
+    adc_service_poll();
+  }
   esp_err_t err = drv_pump_run_until(esp_timer_get_time() + dwell + margin); /* 驱动返回值。 */
   while (err == ESP_OK)
   {
     vTaskDelay(pdMS_TO_TICKS(BOARD_SWEEP_SAMPLE_MS));
+    adc_service_poll();
+    if (!adc_service_temperature_allowed())
+    {
+      err = drv_pump_stop();
+      if (err != ESP_OK)
+      {
+        return err;
+      }
+      return ESP_ERR_NOT_FINISHED;
+    }
     err = drv_pump_poll();
     if (err != ESP_OK)
     {
@@ -65,7 +84,13 @@ static esp_err_t measure_point(float *mean, float *actual)
       *mean = sum / count;
       return drv_pump_stop();
     }
-    err = drv_adc_read(DRV_ADC_PUMP_CURRENT, BOARD_ADC_FILTER_SAMPLES, &sample);
+    drv_adc_snapshot_t snapshot; /* 本轮公共采样快照。 */
+    err = drv_adc_get_snapshot(&snapshot);
+    if (err != ESP_OK)
+    {
+      return err;
+    }
+    sample = snapshot.channel[DRV_ADC_PUMP_CURRENT];
     if (err != ESP_OK || !sample.value_valid)
     {
       ESP_LOGE(TAG, "ADC raw=%d faults=0x%x", sample.raw, (unsigned)sample.faults);
@@ -99,7 +124,7 @@ static void sweep_task(void *arg)
   esp_err_t err = drv_pump_init(); /* 初始化及扫频结果。 */
   if (err == ESP_OK)
   {
-    err = drv_adc_init();
+    err = adc_service_init();
   }
   while (err == ESP_OK)
   {
@@ -127,6 +152,12 @@ static void sweep_task(void *arg)
         best = actual;
         target = hz;
       }
+    }
+    if (err == ESP_ERR_NOT_FINISHED)
+    {
+      ESP_LOGW(TAG, "temperature interlock: discard sweep and wait for recovery");
+      err = ESP_OK;
+      continue;
     }
     if (err == ESP_OK)
     {

@@ -7,6 +7,14 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdbool.h>
+
+/**
+ * @brief 读取公共采集任务发布的泵阀温度许可。
+ * @return 两路温度均有效且没有过温锁定时返回 true。
+ * @note 首次有效采样前禁止驱动。
+ */
+bool adc_service_temperature_allowed(void);
 
 /**
  * @brief 统一初始化ADC资源，成功后不再重复初始化。

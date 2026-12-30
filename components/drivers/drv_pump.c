@@ -4,16 +4,13 @@
  * @author zhang
  * @date 2026-12-08
  */
-#include "drv_adc.h"
 #include "drv_pump.h"
-#include <string.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
 #include "driver/mcpwm_prelude.h"
-#include "esp_adc/adc_oneshot.h"
 #include "freertos/semphr.h"
 
 static drv_pump_config_t s_config;                         /* s_config：配置。 */
@@ -80,23 +77,13 @@ static esp_err_t timing_config(void)
 }
 
 /**
- * @brief 校验轮询和运行期限，按测试配置决定是否校验 ADC 阈值，并计算 PWM 周期及死区。
+ * @brief 校验轮询期限和升压等待时间，计算 PWM 周期及死区。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
 static esp_err_t validate_limits(void)
 {
-  if (!s_config.feedback_timeout_ms || !s_config.power_settle_ms)
-  {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if (!s_config.skip_adc_monitoring &&
-    (s_config.adc_max_raw != 4095 || s_config.current_trip_raw <= 0 ||
-      s_config.current_trip_raw >= s_config.adc_max_raw ||
-      s_config.temperature_valid_min_raw <= 0 ||
-      s_config.temperature_valid_max_raw >= s_config.adc_max_raw ||
-      s_config.temperature_trip_raw <= s_config.temperature_valid_min_raw ||
-      s_config.temperature_trip_raw >= s_config.temperature_valid_max_raw))
+  if (!s_config.poll_timeout_ms || !s_config.power_settle_ms)
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -185,7 +172,7 @@ static esp_err_t hardware_force_off(void)
     remember_error(&err, stop_err);
     if (stop_err == ESP_OK)
     {
-      TickType_t wait = pdMS_TO_TICKS(s_config.feedback_timeout_ms) + 1; /* wait：等待。 */
+      TickType_t wait = pdMS_TO_TICKS(s_config.poll_timeout_ms) + 1; /* wait：等待。 */
       if (xSemaphoreTake(s_hw.stopped, wait) == pdTRUE)
       {
         s_hw.timer_running = false;
@@ -200,7 +187,7 @@ static esp_err_t hardware_force_off(void)
 }
 
 /**
- * @brief 先关闭功率输出，再依次停用并释放 MCPWM、ADC 和停止同步资源，保留清理错误。
+ * @brief 关闭功率输出并释放 MCPWM 和停止同步资源，保留清理错误。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
@@ -269,7 +256,6 @@ static esp_err_t hardware_cleanup(void)
     }
     s_hw.timer = NULL;
   }
-  /* ADC1由drv_adc统一拥有，泵清理不得删除共享单元。 */
   if (s_hw.stopped)
   {
     vSemaphoreDelete(s_hw.stopped);
@@ -397,7 +383,7 @@ static esp_err_t configure_leg(int leg)
 }
 
 /**
- * @brief 校验硬件和共享ADC就绪状态，准备升压及MCPWM定时器与双桥臂。
+ * @brief 校验硬件配置，准备升压及 MCPWM 定时器与双桥臂。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 内部辅助函数，由本模块控制调用时序。
  */
@@ -407,18 +393,6 @@ static esp_err_t hardware_init(void)
   if (board_validate_config(board) != ESP_OK)
   {
     return ESP_ERR_INVALID_ARG;
-  }
-  if (!s_config.skip_adc_monitoring &&
-    (s_config.adc_unit != 1 || s_config.current_channel != BOARD_ADC_PUMP_CURRENT_CHANNEL ||
-      s_config.temperature_channel != BOARD_ADC_PUMP_TEMP_CHANNEL ||
-      s_config.adc_attenuation != ADC_ATTEN_DB_12))
-  {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if (!s_config.skip_adc_monitoring && !drv_adc_is_ready())
-  {
-    /* ADC由采集服务统一初始化；依赖未就绪时禁止继续建立功率控制资源。 */
-    return ESP_ERR_INVALID_STATE;
   }
   uint64_t used = 0; /* used：已使用。 */
   int pins[] = { s_config.high_gpio[0], s_config.low_gpio[0], s_config.high_gpio[1],
@@ -540,8 +514,7 @@ static bool power_permitted(void)
   return !board_power_inhibited() && board->validation == BOARD_VERIFIED &&
     board->pcb_identity_confirmed && board->power_polarity_verified &&
     board->safety_limits_verified && s_config.validation == BOARD_VERIFIED &&
-    s_config.timing_verified && (s_config.skip_adc_monitoring || s_config.adc_limits_verified) &&
-    s_config.power_sequence_verified &&
+    s_config.timing_verified && s_config.power_sequence_verified &&
     (!s_config.auxiliary_pump_shared || s_config.auxiliary_pump_allowed);
 }
 
@@ -576,64 +549,6 @@ static esp_err_t backend_start_pwm(void)
 }
 
 /**
- * @brief 读取真实 ADC，返回泵电流、温度原始值及采样时间。
- * @param[in,out] sample 样本。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static esp_err_t backend_read(drv_pump_feedback_t *sample)
-{
-  drv_adc_sample_t current;     /* 共用ADC1取得的泵电流采样。 */
-  drv_adc_sample_t temperature; /* 共用ADC1取得的泵温度采样。 */
-  esp_err_t err = drv_adc_read(
-    DRV_ADC_PUMP_CURRENT, BOARD_ADC_FILTER_SAMPLES, &current); /* 保留采样、校准与诊断错误。 */
-  if (err != ESP_OK)
-  {
-    return err;
-  }
-  err = drv_adc_read(DRV_ADC_PUMP_TEMP, BOARD_ADC_FILTER_SAMPLES, &temperature);
-  sample->current_raw = current.raw;
-  sample->temperature_raw = temperature.raw;
-  /* 使用首路采样开始时刻，不以完成时刻掩盖读取耗时。 */
-  sample->timestamp_us = current.acquired_us;
-  return err;
-}
-
-/**
- * @brief 检查反馈时间戳、ADC 有效范围和电流温度阈值，将异常汇总为泵故障位图。
- * @param[in] sample 样本。
- * @param[in] now 当前时间。
- * @return 返回 uint32_t 类型的计算或查询结果，具体取值见实现。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static uint32_t feedback_faults(const drv_pump_feedback_t *sample, int64_t now)
-{
-  uint32_t faults = 0; /* faults：故障集合。 */
-  if (sample->timestamp_us <= 0 || sample->timestamp_us > now ||
-    now - sample->timestamp_us >= (int64_t)s_config.feedback_timeout_ms * 1000)
-  {
-    faults |= DRV_PUMP_FAULT_FEEDBACK_TIMEOUT;
-  }
-  if (sample->current_raw < 0 || sample->current_raw >= s_config.adc_max_raw ||
-    sample->temperature_raw < s_config.temperature_valid_min_raw ||
-    sample->temperature_raw > s_config.temperature_valid_max_raw)
-  {
-    faults |= DRV_PUMP_FAULT_FEEDBACK;
-  }
-  if (sample->current_raw >= s_config.current_trip_raw)
-  {
-    faults |= DRV_PUMP_FAULT_OVERCURRENT;
-  }
-  if ((s_config.temperature_hot_above &&
-        sample->temperature_raw >= s_config.temperature_trip_raw) ||
-    (!s_config.temperature_hot_above && sample->temperature_raw <= s_config.temperature_trip_raw))
-  {
-    faults |= DRV_PUMP_FAULT_OVERTEMPERATURE;
-  }
-  return faults;
-}
-
-/**
  * @brief 锁存泵故障及错误码，尝试关闭全部输出并发布故障状态，记录关断失败。
  * @param[in] faults 故障集合。
  * @param[in] cause cause。
@@ -653,38 +568,6 @@ static esp_err_t latch_fault(uint32_t faults, esp_err_t cause)
   }
   publish_status();
   return cause;
-}
-
-/**
- * @brief 正常模式读取并检查 ADC 反馈，异常时关断；免 ADC 联调模式跳过采样，不伪造有效反馈。
- * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
- * @note 内部辅助函数，由本模块控制调用时序。
- */
-static esp_err_t read_checked(void)
-{
-  if (s_config.skip_adc_monitoring)
-  {
-    return ESP_OK;
-  }
-  drv_pump_feedback_t sample = { 0 };    /* sample：样本。 */
-  int64_t begin = esp_timer_get_time();  /* begin：起始。 */
-  esp_err_t err = backend_read(&sample); /* err：错误码。 */
-  if (err != ESP_OK)
-  {
-    return latch_fault(DRV_PUMP_FAULT_FEEDBACK, err);
-  }
-  s_status.feedback = sample;
-  int64_t now = esp_timer_get_time();              /* now：当前时间。 */
-  uint32_t faults = feedback_faults(&sample, now); /* faults：故障集合。 */
-  if (now < begin || now - begin >= (int64_t)s_config.feedback_timeout_ms * 1000)
-  {
-    faults |= DRV_PUMP_FAULT_FEEDBACK_TIMEOUT;
-  }
-  if (faults)
-  {
-    return latch_fault(faults, ESP_ERR_INVALID_STATE);
-  }
-  return ESP_OK;
 }
 
 /**
@@ -755,7 +638,7 @@ esp_err_t drv_pump_init(void)
 }
 
 /**
- * @brief 校验所有者、期限及反馈，先关断旧输出再开启升压，记录运行期限并进入供电等待状态。
+ * @brief 校验所有者、期限，先关断旧输出再开启升压，记录运行期限并进入供电等待状态。
  * @param[in] deadline_us 本路选通后确定的绝对截止时间，单位微秒。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
@@ -774,17 +657,12 @@ esp_err_t drv_pump_run_until(int64_t deadline_us)
   {
     return latch_fault(DRV_PUMP_FAULT_INHIBITED, ESP_ERR_INVALID_STATE);
   }
-  esp_err_t err = read_checked(); /* err：错误码。 */
-  if (err != ESP_OK)
-  {
-    return err;
-  }
-  err = backend_off();
+  esp_err_t err = backend_off(); /* 启动前关断旧输出的结果。 */
   if (err != ESP_OK)
   {
     return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
   }
-  /* 反馈采集和关断期间也消耗本路调压时间。 */
+  /* 关断期间也消耗本路调压时间。 */
   if (esp_timer_get_time() >= deadline_us)
   {
     return ESP_ERR_TIMEOUT;
@@ -806,7 +684,7 @@ esp_err_t drv_pump_run_until(int64_t deadline_us)
 }
 
 /**
- * @brief 检查运行期限、轮询间隔和电流温度反馈，供电稳定后启动 PWM，异常时锁存故障并关断。
+ * @brief 检查运行期限、轮询间隔，供电稳定后启动 PWM，异常时锁存故障并关断。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
@@ -829,17 +707,12 @@ esp_err_t drv_pump_poll(void)
   {
     return drv_pump_stop();
   }
-  if (now < s_last_poll_us || now - s_last_poll_us >= (int64_t)s_config.feedback_timeout_ms * 1000)
+  if (now < s_last_poll_us || now - s_last_poll_us >= (int64_t)s_config.poll_timeout_ms * 1000)
   {
-    return latch_fault(DRV_PUMP_FAULT_FEEDBACK_TIMEOUT, ESP_ERR_TIMEOUT);
+    return latch_fault(DRV_PUMP_FAULT_POLL_TIMEOUT, ESP_ERR_TIMEOUT);
   }
   s_last_poll_us = now;
-  esp_err_t err = read_checked(); /* err：错误码。 */
-  if (err != ESP_OK)
-  {
-    return err;
-  }
-  /* ADC reads can take time: never start PWM after the runtime deadline. */
+  /* 启动 PWM 前再次确认运行期限。 */
   now = esp_timer_get_time();
   if (now >= s_deadline_us)
   {
@@ -848,7 +721,7 @@ esp_err_t drv_pump_poll(void)
   if (s_status.state == DRV_PUMP_STARTING &&
     now - s_start_us >= (int64_t)s_config.power_settle_ms * 1000)
   {
-    err = backend_start_pwm();
+    esp_err_t err = backend_start_pwm(); /* 硬件启动结果。 */
     if (err != ESP_OK)
     {
       return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
@@ -905,7 +778,7 @@ esp_err_t drv_pump_trip(void)
 }
 
 /**
- * @brief 检查所有者、硬件资格及反馈，确认可恢复后清除泵故障并返回停止状态。
+ * @brief 检查所有者、硬件资格及关断结果，确认可恢复后清除泵故障并返回停止状态。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
@@ -921,11 +794,6 @@ esp_err_t drv_pump_clear_fault(void)
     return ESP_ERR_INVALID_STATE;
   }
   esp_err_t err = drv_pump_stop(); /* err：错误码。 */
-  if (err != ESP_OK)
-  {
-    return err;
-  }
-  err = read_checked();
   if (err != ESP_OK)
   {
     return err;
@@ -969,7 +837,7 @@ esp_err_t drv_pump_deinit(void)
 }
 
 /**
- * @brief 在临界区内复制已发布的泵状态，包括运行状态、反馈、故障和关断结果。
+ * @brief 在临界区内复制已发布的泵状态，包括运行状态、故障和关断结果。
  * @param[out] out 输出。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
@@ -987,7 +855,7 @@ esp_err_t drv_pump_get_status(drv_pump_status_t *out)
 }
 
 /**
- * @brief 提供候选 PWM、桥臂及 ADC 映射配置；死区和保护参数保留待验证状态。
+ * @brief 提供候选 PWM 和桥臂配置；死区和上电时序保留待验证状态。
  * @param[out] out 输出。
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
@@ -1008,16 +876,9 @@ esp_err_t drv_pump_get_config(drv_pump_config_t *out)
     .high_gpio = { DRV_PUMP_L_PWM_GPIO, DRV_PUMP_R_PWM_GPIO },
     .low_gpio = { DRV_PUMP_R_PWM_N_GPIO, DRV_PUMP_L_PWM_N_GPIO },
     .boost_gpio = DRV_PUMP_BOOST_EN_GPIO,
-    .adc_unit = 1,
-    .current_channel = BOARD_ADC_PUMP_CURRENT_CHANNEL,
-    .temperature_channel = BOARD_ADC_PUMP_TEMP_CHANNEL,
-    .adc_attenuation = ADC_ATTEN_DB_12,
-    .adc_max_raw = BOARD_PUMP_ADC_MAX_RAW,
-    .temperature_hot_above = BOARD_PUMP_TEMPERATURE_HOT_ABOVE,
-    .skip_adc_monitoring = BOARD_PUMP_SKIP_ADC_MONITORING,
     .allow_unverified_test = BOARD_POWER_BRINGUP_ENABLED,
     .power_settle_ms = BOARD_PUMP_POWER_SETTLE_MS,
-    .feedback_timeout_ms = BOARD_PUMP_POLL_TIMEOUT_MS,
+    .poll_timeout_ms = BOARD_PUMP_POLL_TIMEOUT_MS,
     /* Bring-up authorization does not set electrical qualification flags. */
     .auxiliary_pump_shared = true,
     .auxiliary_pump_allowed = BOARD_PUMP_AUXILIARY_ALLOWED,
