@@ -1024,3 +1024,49 @@ esp_err_t drv_pump_get_config(drv_pump_config_t *out)
   };
   return ESP_OK;
 }
+
+/**
+ * @brief 停泵状态下设置台架扫频目标，沿用硬件互补和死区。
+ * @param[in] hz 目标频率，单位赫兹。
+ * @return 成功返回 ESP_OK，状态或硬件异常返回错误码。
+ * @note 仅泵所有者可调用。
+ */
+esp_err_t drv_pump_set_test_frequency(uint32_t hz)
+{
+  if (!is_owner() || !s_backend_ready || s_status.state != DRV_PUMP_STOPPED ||
+    !s_status.outputs_commanded_off || s_hw.timer_running)
+  {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (hz < BOARD_SWEEP_MIN_HZ || hz > BOARD_SWEEP_MAX_HZ)
+  {
+    return ESP_ERR_INVALID_ARG;
+  }
+  s_config.frequency_hz = hz;
+  esp_err_t err = timing_config(); /* 周期量化及硬件更新结果。 */
+  if (err == ESP_OK)
+  {
+    /* ????????????????????? */
+    if (s_status.frequency_millihz < BOARD_SWEEP_MIN_HZ * 1000U)
+    {
+      s_status.period_ticks -= 2;
+    }
+    else if (s_status.frequency_millihz > BOARD_SWEEP_MAX_HZ * 1000U)
+    {
+      s_status.period_ticks += 2;
+    }
+    s_status.frequency_millihz =
+      (uint32_t)((uint64_t)s_config.resolution_hz * 1000 / s_status.period_ticks);
+    err = mcpwm_timer_set_period(s_hw.timer, s_status.period_ticks);
+  }
+  for (int leg = 0; err == ESP_OK && leg < 2; ++leg)
+  {
+    err = mcpwm_comparator_set_compare_value(s_hw.comparator[leg], s_status.period_ticks / 2);
+  }
+  if (err != ESP_OK)
+  {
+    return latch_fault(DRV_PUMP_FAULT_BACKEND, err);
+  }
+  publish_status();
+  return ESP_OK;
+}

@@ -113,7 +113,7 @@ static void framework_task(void *arg)
     else if (id == PILLOW_TASK_PRESSURE)
     {
       sensor_service_poll();
-#ifndef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_EIGHT_SENSORS
       pillow_sensor_snapshot_t snapshot; /* 刚发布的压力业务快照。 */
       if (sensor_service_read(&snapshot) == ESP_OK)
       {

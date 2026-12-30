@@ -4,6 +4,9 @@
  * @author zhang
  * @date 2026-12-08
  */
+#include "drv_pump.h"
+
+#if !BOARD_PUMP_SWEEP_ENABLED
 #include "board_init.h"
 #include "diagnostics.h"
 #include "event_manager.h"
@@ -50,3 +53,4 @@ void app_main(void)
   diagnostics_boot();
   task_manager_release();
 }
+#endif

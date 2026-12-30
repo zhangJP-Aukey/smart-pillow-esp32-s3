@@ -14,7 +14,7 @@
 #include <limits.h>
 
 #include "board_pressure.h"
-#ifdef BOARD_USE_XS142
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "drv_gzp5859_sensor.h" /* 复用纯数学的补码解码和中值函数。 */
@@ -24,8 +24,8 @@ typedef struct
   bool filter_ready, zero_calibrated; /* filter_ready：滤波
                                                      就绪标志；zero_calibrated：零点 已校准。 */
   uint32_t bus_generation, sequence, last_raw,
-    same_count;                  /* bus_generation：总线 代次；sequence：序号；last_raw：上次
-                                    原始值；same_count：same 数量。 */
+    same_count; /* bus_generation：总线 代次；sequence：序号；last_raw：上次
+                   原始值；same_count：same 数量。 */
   int64_t conversion_started_us; /* 单次转换触发前时刻，拒绝切阀前转换。 */
   int64_t filter_q8;             /* filter_q8：滤波 q8。 */
   int32_t history[3], zero_pa;   /* history：history；zero_pa：零点 帕。 */
@@ -171,7 +171,7 @@ esp_err_t drv_xs142_init(void)
   {
     return err;
   }
-  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  for (unsigned i = 0; i < BOARD_PRESSURE_SENSOR_COUNT; ++i)
   {
     if (s_config.pressure_channel[i] > 7)
     {
@@ -306,7 +306,7 @@ esp_err_t drv_xs142_read_all(pillow_pressure_frame_t *out)
   esp_err_t mux_status =
     s_initialized ? drv_tca9548a_init() : ESP_ERR_INVALID_STATE; /* mux_status：mux 状态。 */
   /* 保留八路帧布局，未安装通道不发起总线事务。 */
-  for (unsigned i = BOARD_ZONE_COUNT; i < PILLOW_PRESSURE_COUNT; ++i)
+  for (unsigned i = BOARD_PRESSURE_SENSOR_COUNT; i < PILLOW_PRESSURE_COUNT; ++i)
   {
     out->channel[i].logical_channel = i;
     out->channel[i].mux_channel = s_config.pressure_channel[i];
@@ -314,7 +314,7 @@ esp_err_t drv_xs142_read_all(pillow_pressure_frame_t *out)
     out->channel[i].io_error = ESP_ERR_NOT_SUPPORTED;
   }
   esp_err_t started[PILLOW_PRESSURE_COUNT]; /* 各通道独立保存触发结果。 */
-  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  for (unsigned i = 0; i < BOARD_PRESSURE_SENSOR_COUNT; ++i)
   {
     started[i] = mux_status;
     if (mux_status == ESP_OK)
@@ -327,7 +327,7 @@ esp_err_t drv_xs142_read_all(pillow_pressure_frame_t *out)
   {
     vTaskDelay(pdMS_TO_TICKS(10) + 1);
   }
-  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  for (unsigned i = 0; i < BOARD_PRESSURE_SENSOR_COUNT; ++i)
   {
     pillow_pressure_sample_t *sample = &out->channel[i]; /* sample：样本。 */
     channel_state_t *state = &s_channels[i];             /* state：状态。 */
@@ -423,7 +423,8 @@ esp_err_t drv_xs142_zero_request(uint8_t mask, uint16_t samples, bool ambient_co
   {
     return ESP_ERR_INVALID_STATE;
   }
-  if (!ambient_confirmed || !mask || (mask & ~BOARD_ZONE_MASK) || samples < 8 || samples > 256)
+  if (!ambient_confirmed || !mask || (mask & ~BOARD_PRESSURE_SENSOR_MASK) || samples < 8 ||
+    samples > 256)
   {
     return ESP_ERR_INVALID_ARG;
   }
@@ -432,7 +433,7 @@ esp_err_t drv_xs142_zero_request(uint8_t mask, uint16_t samples, bool ambient_co
     return ESP_ERR_INVALID_STATE;
   }
   s_zero = (pillow_zero_status_t){ .pending_mask = mask };
-  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  for (unsigned i = 0; i < BOARD_PRESSURE_SENSOR_COUNT; ++i)
   {
     if (mask & (1U << i))
     {

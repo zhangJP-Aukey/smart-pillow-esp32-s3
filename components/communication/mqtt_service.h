@@ -12,6 +12,12 @@
 /* MQTT transport switch: 1 = enabled, 0 = disabled. */
 #define PILLOW_MQTT_ENABLED 1
 
+/* MQTT 周期压力上报，1 开启，0 关闭。主动查询及其他事件保持原协议。 */
+#define PILLOW_MQTT_PRESSURE_REPORT_ENABLE 0
+#if PILLOW_MQTT_PRESSURE_REPORT_ENABLE != 0 && PILLOW_MQTT_PRESSURE_REPORT_ENABLE != 1
+#error "PILLOW_MQTT_PRESSURE_REPORT_ENABLE must be 0 or 1"
+#endif
+
 /* Deployment region; CN allows 2.4 GHz channels 1..13. */
 #define PILLOW_WIFI_COUNTRY_CODE "CN"
 
@@ -36,7 +42,8 @@ typedef void (*pillow_mqtt_config_done_t)(uint32_t token, uint8_t result);
  * @return ESP_OK 表示成功；其他值为错误码，具体分支见实现。
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
-esp_err_t pillow_mqtt_configure(const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done);
+esp_err_t pillow_mqtt_configure(
+  const pillow_ble_command_t *command, uint32_t token, pillow_mqtt_config_done_t done);
 
 /**
  * @brief 读取 Wi-Fi 和 MQTT 的协议状态值。

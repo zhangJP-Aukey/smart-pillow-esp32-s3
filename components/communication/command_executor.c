@@ -10,6 +10,7 @@
 #include "mqtt_service.h"
 #include "board_pressure.h"
 #include "sensor_service.h"
+#include "boot_fill.h"
 #include "pillow_version.h"
 #include "esp_mac.h"
 #include <stdio.h>
@@ -26,14 +27,22 @@
 bool pillow_read_status(uint8_t data[PILLOW_STATUS_BYTES])
 {
   pillow_pressure_frame_t snapshot; /* 已检查采样龄期的压力快照。 */
+  _Static_assert(BOARD_BAG_COUNT == PILLOW_PRESSURE_CHANNEL_COUNT, "Pressure frame mismatch");
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
+  /* 最老样本覆盖采集轮及下一轮，沿用算法的两轮时效限制。 */
+  const uint32_t max_age_ms = 2U * BOARD_BAG_COUNT * BOARD_SCAN_SLOT_MS; /* 单位毫秒。 */
+  if (pillow_bag_pressures_get(&snapshot, max_age_ms) != ESP_OK)
+#else
+  /* 独立测压板直接取同一帧的八路有效样本。 */
   if (sensor_service_get_pressure_frame(&snapshot) != ESP_OK ||
-    (snapshot.valid_mask & BOARD_ZONE_MASK) != BOARD_ZONE_MASK)
+    (snapshot.valid_mask & BOARD_BAG_ALL_MASK) != BOARD_BAG_ALL_MASK)
+#endif
   {
     return false;
   }
   memset(data, 0, PILLOW_STATUS_BYTES);
   data[0] = 0x04; /* 姿态分类未就绪，编码为未知。 */
-  for (unsigned i = 0; i < BOARD_ZONE_COUNT; ++i)
+  for (unsigned i = 0; i < BOARD_BAG_COUNT; ++i)
   {
     int32_t pa = snapshot.channel[i].pressure_pa; /* 实测压力，单位 Pa。 */
     if (pa < 0 || pa > UINT16_MAX)

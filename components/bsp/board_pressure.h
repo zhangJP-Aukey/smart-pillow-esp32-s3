@@ -7,24 +7,30 @@
 #pragma once
 #include <limits.h>
 
-/* 默认 XS142D020，注释下一行切回 GZP5859D-C。 */
-#define BOARD_USE_XS142
+/* 二选一，单颗 XS142 切阀测压或旧板八颗 GZP5859 独立测压。 */
+#define BOARD_PRESSURE_SINGLE_SENSOR // 单传感器切阀测量八个气囊
+// #define BOARD_PRESSURE_EIGHT_SENSORS //八传感器独立采集
+#if defined(BOARD_PRESSURE_SINGLE_SENSOR) == defined(BOARD_PRESSURE_EIGHT_SENSORS)
+#error "Select exactly one pressure sensor topology"
+#endif
 
-#ifdef BOARD_USE_XS142
+/* 上电补气，0 跳过，1 按目标补气。手动和算法调压独立。 */
+#define BOARD_BOOT_AUTO_FILL_ENABLE 0
+#if BOARD_BOOT_AUTO_FILL_ENABLE != 0 && BOARD_BOOT_AUTO_FILL_ENABLE != 1
+#error "BOARD_BOOT_AUTO_FILL_ENABLE must be 0 or 1"
+#endif
+
+#define BOARD_BAG_COUNT 8
+#define BOARD_BAG_ALL_MASK ((1U << BOARD_BAG_COUNT) - 1U) /* 八个逻辑气囊的有效位。 */
+
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 /* 未验证：按现有正压气路配置，待核对完整后缀及实板。 */
 #define BOARD_PRESSURE_ADDRESS 0x6D
 /* 主路仅一颗 U3 接 CH0，采集数量独立于气囊数。 */
-#define BOARD_ZONE_COUNT 1
-/* 临时 G1 充放气测试，注释下一行恢复单次充气。 */
-// #define PILLOW_G1_CYCLE_TEST
+#define BOARD_PRESSURE_SENSOR_COUNT 1
 
 /* 用户确认的接线，未实测。ZV01 公共泄气，ZV02～08 和 VENT 依次对应 G1～G8。 */
-#ifndef PILLOW_G1_CYCLE_TEST
-#define BOARD_SHARED_BOOT_TEST
-#endif
-#define BOARD_BAG_COUNT 8
-#define BOARD_BAG_ALL_MASK ((1U << BOARD_BAG_COUNT) - 1U) /* 八路逻辑气囊，不是物理传感器掩码。 */
-#define BOARD_MAIN_SENSOR_INDEX 0U                        /* U3 主干测压通道。 */
+#define BOARD_MAIN_SENSOR_INDEX 0U /* U3 主干测压通道。 */
 #define BOARD_BAG_MASK(i) (1U << ((i) == 7 ? 10 : (i) + 1))
 #define BOARD_RELEASE_INDEX 0U /* ZV01 公共泄气阀在驱动表中的位置。 */
 #define BOARD_RELEASE_MASK (1U << BOARD_RELEASE_INDEX)
@@ -61,7 +67,7 @@ static inline int board_vent_open_ms(int excess_pa)
     { 1000, 300 },
     { 2000, 600 },
     { 3000, 1000 },
-    { INT_MAX, 1500 }, //覆盖所有大于3000 Pa的压差
+    { INT_MAX, 1500 }, // 覆盖所有大于3000 Pa的压差
   }; /* 各档压差上限与开阀时间。 */
   for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i)
   {
@@ -97,20 +103,14 @@ static inline int board_vent_open_ms(int excess_pa)
 
 #define BOARD_VENT_CHECK_MS 200 /* 两次静态复测的最小间隔，单位 ms。 */
 
-#define BOARD_TEST_FILL_PA 5000
-#define BOARD_TEST_VENT_PA 500
-#define BOARD_TEST_HOLD_MS 10000
-#define BOARD_INFLATE_MASK BOARD_BAG_MASK(0)
-#define BOARD_VENT_MASK (BOARD_RELEASE_MASK | BOARD_INFLATE_MASK)
-/* 未实板验证：按驱动阀表索引置位，抽气时只打开 ZV02、GV01 和 GV02。 */
-#define BOARD_EXTRACT_MASK (BOARD_INFLATE_MASK | (1U << 8) | (1U << 9))
 #define BOARD_XS_FULLSCALE_PA 32768 /* V1.1 第 5 页，2^14 < 20000 < 2^15。 */
 #else
 /* 保留原 GZP5859D-C 配置。 */
+/* 旧版八传感器接线及地址须在对应硬件复核。 */
 #define BOARD_PRESSURE_ADDRESS 0x58
-#define BOARD_ZONE_COUNT 8
+#define BOARD_PRESSURE_SENSOR_COUNT 8
 #endif
 
-#define BOARD_ZONE_MASK ((1U << BOARD_ZONE_COUNT) - 1U)
+#define BOARD_PRESSURE_SENSOR_MASK ((1U << BOARD_PRESSURE_SENSOR_COUNT) - 1U)
 #define BOARD_PRESSURE_MIN_PA 0
 #define BOARD_PRESSURE_MAX_PA 20000

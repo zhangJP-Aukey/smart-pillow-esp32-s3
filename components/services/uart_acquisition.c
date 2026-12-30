@@ -486,7 +486,7 @@ static void sample_if_due(void)
     {
       return;
     }
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
     if (p->timestamp_us - r->timestamp_us >
         (int64_t)BOARD_BAG_COUNT * BOARD_SCAN_SLOT_MS * 1000 + max_age ||
       (i > 0 && r->timestamp_us <= p->zone[i - 1].timestamp_us))

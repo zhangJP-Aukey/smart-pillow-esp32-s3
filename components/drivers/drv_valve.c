@@ -250,8 +250,7 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
     publish();
     return ESP_ERR_INVALID_STATE;
   }
-#ifdef BOARD_USE_XS142
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
   if (channel >= BOARD_BAG_COUNT || route == DRV_VALVE_ROUTE_EXTRACT)
   {
     return ESP_ERR_NOT_SUPPORTED;
@@ -261,26 +260,6 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
   {
     outputs |= BOARD_RELEASE_MASK;
   }
-#else
-  /* 单路测试沿用原气路。 */
-  if (channel >= BOARD_ZONE_COUNT)
-  {
-    return ESP_ERR_NOT_SUPPORTED;
-  }
-  uint16_t outputs = BOARD_INFLATE_MASK; /* 本次需要打开的物理阀。 */
-  if (route == DRV_VALVE_ROUTE_VENT)
-  {
-    outputs = BOARD_VENT_MASK;
-  }
-  else if (route == DRV_VALVE_ROUTE_EXTRACT)
-  {
-#ifdef PILLOW_G1_CYCLE_TEST
-    outputs = BOARD_EXTRACT_MASK;
-#else
-    return ESP_ERR_NOT_SUPPORTED;
-#endif
-  }
-#endif
   for (unsigned i = 0; i < sizeof(s_pins) / sizeof(s_pins[0]) && err == ESP_OK; ++i)
   {
     if (outputs & (1U << i))
@@ -320,7 +299,7 @@ esp_err_t drv_valve_select_route(uint8_t channel, drv_valve_route_t route)
  */
 esp_err_t drv_valve_set_common(uint8_t channel, drv_valve_route_t route, bool open)
 {
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
   _Static_assert((1U << BOARD_FILL_B_INDEX) == DRV_VALVE_GV02_MASK, "GV02 index mismatch");
   if (!owner() || !s_status.initialized || s_status.inhibited || s_status.faulted || !permitted() ||
     channel >= BOARD_BAG_COUNT)

@@ -111,7 +111,7 @@ static inline int32_t target_cutoff(int32_t target, bool fill)
   return (int32_t)cutoff;
 }
 
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 #include "drv_pump.h"
 #include "drv_valve.h"
 #include "sensor_service.h"

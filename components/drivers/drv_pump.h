@@ -8,9 +8,29 @@
 
 #include "board_init.h"
 
+/* 1：上电仅扫频，0：恢复原应用。 */
+#define BOARD_PUMP_SWEEP_ENABLED 0
+
+#define BOARD_SWEEP_MIN_HZ 19500U
+#define BOARD_SWEEP_MAX_HZ 21500U
+#define BOARD_SWEEP_STEP_HZ 80U
+#define BOARD_SWEEP_DWELL_MS 5000U
+#define BOARD_SWEEP_SAMPLE_MS 20U
+#define BOARD_SWEEP_LOG_MS 500U
+
 /* 本驱动统一维护的硬件映射与参数；保留原有参数名及验证状态。 */
-/* 用户指定的波形测试目标；不表示压电泵工作点已经过实机验证。 */
-#define BOARD_PUMP_FREQUENCY_HZ 20000U
+/* 用户指定的波形测试目标；不表示压电泵工作点已经过实机验证。
+   扫描气泵电流最大时的工作频率为 20,242.91 Hz（约 20.24 kHz）
+   两轮测试的电流峰值均出现在 20.24 kHz，两轮峰值平均电流为 54.952 mA。
+   建议将气泵工作频率设为：20240
+   对应 MCPWM 参数：
+  - 分辨率：10 MHz        ---自动计算
+  - PWM 周期：494 ticks   ---自动计算
+  - 半周期：247 ticks     ---自动计算
+  - 死区：20 ticks（2 µs）
+
+*/
+#define BOARD_PUMP_FREQUENCY_HZ 20240 //20000U
 /* 沿用 10 MHz 计时分辨率；20 kHz 对应 500 tick，每半周期 250 tick。 */
 #define BOARD_PUMP_RESOLUTION_HZ 10000000U
 /* 驱动明确使用 ADC_BITWIDTH_12，原始码范围为 0..4095。 */
@@ -175,3 +195,11 @@ esp_err_t drv_pump_get_status(drv_pump_status_t *out);
  * @note 调用前提及错误处理以当前实现和调用方约束为准。
  */
 esp_err_t drv_pump_get_config(drv_pump_config_t *out);
+
+/**
+ * @brief 停泵状态下设置台架扫频目标，沿用硬件互补和死区。
+ * @param[in] hz 目标频率，单位赫兹。
+ * @return 成功返回 ESP_OK，状态或硬件异常返回错误码。
+ * @note 仅泵所有者可调用。
+ */
+esp_err_t drv_pump_set_test_frequency(uint32_t hz);

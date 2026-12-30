@@ -10,7 +10,7 @@
 #include "imu_service.h"
 #include "boot_fill.h"
 #include "board_pressure.h"
-#ifdef BOARD_USE_XS142
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 #include "drv_xs142_sensor.h"
 #define drv_pressure_init drv_xs142_init
 #define drv_pressure_read_all drv_xs142_read_all
@@ -100,18 +100,6 @@ void sensor_service_poll(void)
   portEXIT_CRITICAL(&s_cache_lock);
   xSemaphoreGive(s_mutex);
   device_state_publish_pressure(&frame);
-#ifdef BOARD_USE_XS142
-  static int64_t next_log_us; /* 首次有效和恢复时立即打印，持续有效时每秒一次。 */
-  if (frame.channel[0].valid && (!(s_last_valid & 1U) || frame.published_us >= next_log_us))
-  {
-#ifdef BOARD_SHARED_BOOT_TEST
-    //ESP_LOGI("pressure", "main line=%ldPa", (long)frame.channel[0].pressure_pa);
-#else
-    ESP_LOGI("pressure", "G1 pressure=%ldPa", (long)frame.channel[0].pressure_pa);
-#endif
-    next_log_us = frame.published_us + 1000000;
-  }
-#endif
   if (frame.valid_mask != s_last_valid)
   {
     ESP_LOGI("pressure", "channel validity changed: 0x%02x", frame.valid_mask);
@@ -189,7 +177,7 @@ esp_err_t sensor_service_read(pillow_sensor_snapshot_t *snapshot)
     snapshot->zone[i].error_code =
       frame.channel[i].valid ? PILLOW_ERR_OK : PILLOW_ERR_SENSOR_MISSING;
   }
-  if (frame.valid_mask == BOARD_ZONE_MASK)
+  if (frame.valid_mask == BOARD_PRESSURE_SENSOR_MASK)
   {
     return ESP_OK;
   }

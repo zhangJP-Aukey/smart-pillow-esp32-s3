@@ -110,7 +110,7 @@ void posture_adjust_abort(void)
   portEXIT_CRITICAL(&s_request_lock);
 }
 
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 _Static_assert(BOARD_BAG_COUNT == SA_N_ZONE && SA_N_ZONE == 8, "G1-G8");
 static const float s_base[SA_N_ZONE] = BOARD_BOOT_TARGETS_PA; /* 未受载设定值，不含停泵补偿。 */
 static sa_user_t s_user;                                      /* 最近成功初始化的用户。 */
@@ -292,7 +292,7 @@ bool posture_service_pause(bool pause)
  */
 static void process_posture_frame(void)
 {
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
   static uint32_t last_round;   /* 上次成功处理的轮次。 */
   static uint32_t air_epoch;    /* 已向算法报告的气路动作代次。 */
   static int64_t last_end;      /* 上次有效轮末时刻。 */
@@ -366,7 +366,8 @@ static void process_posture_frame(void)
     reset_prior_batch("air");
   }
   sa_out_t out; /* 本轮识别及调压建议。 */
-  int rc = sa_process(&sa_default_ctx, frame.pa, frame.accel_g, frame.imu_count, air_epoch != frame.air_epoch, &out); /* 本轮识别结果。 */
+  int rc = sa_process(&sa_default_ctx, frame.pa, frame.accel_g, frame.imu_count,
+    air_epoch != frame.air_epoch, &out); /* 本轮识别结果。 */
   if (rc != SA_OK)
   {
     reset_prior_batch("process");

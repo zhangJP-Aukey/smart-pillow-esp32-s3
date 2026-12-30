@@ -10,7 +10,7 @@
 #include "drv_pump.h"
 #include "drv_valve.h"
 #include "board_pressure.h"
-#ifdef BOARD_USE_XS142
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 #define TARGET_ACTIVE_DEFLATE 0
 #else
 #define TARGET_ACTIVE_DEFLATE PILLOW_ENABLE_ACTIVE_DEFLATE
@@ -23,7 +23,7 @@
 #include "freertos/semphr.h"
 #include <string.h>
 
-#ifndef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_EIGHT_SENSORS
 typedef enum
 {
   TARGET_WAIT_SAMPLE,
@@ -50,7 +50,7 @@ static int s_sampling = -2;                                /* -2未接管，-1�
 static bool s_active, s_taken;                             /* 请求活动和接管标志。 */
 static pressure_target_request_t s_request;                /* 当前命令副本。 */
 static unsigned s_channel;                                 /* 当前逻辑通道。 */
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 _Static_assert(BOARD_BAG_COUNT == PILLOW_PRESSURE_CHANNEL_COUNT, "P1 bag count mismatch");
 #else
 static bool s_use_pump; /* 原独立测压板的抽气或充气泵动作。 */
@@ -124,7 +124,7 @@ static void finish(const char *status, bool success)
   s_next_us = esp_timer_get_time() + 1000000;
 }
 
-#ifndef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_EIGHT_SENSORS
 /**
  * @brief 检查当前通道帧有效性、逻辑编号及采集和发布时间，拒绝未来或超龄压力。
  * @param[in] frame 最新压力帧。
@@ -240,11 +240,11 @@ esp_err_t boot_fill_set_targets(const pressure_target_request_t *request)
   {
     return ESP_ERR_INVALID_ARG;
   }
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
   /* 共享测压气路的三种通信来源统一使用逻辑气囊掩码。 */
   const unsigned allowed = BOARD_BAG_ALL_MASK;
 #else
-  const unsigned allowed = BOARD_ZONE_MASK; /* 独立测压气路沿用实际装配通道掩码。 */
+  const unsigned allowed = BOARD_PRESSURE_SENSOR_MASK; /* 独立测压气路沿用实际装配通道掩码。 */
 #endif
   if (request->mask & ~allowed)
   {
@@ -326,7 +326,7 @@ int pressure_target_sampling_state(void)
   return state;
 }
 
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
 /**
  * @brief 以通信请求顺序调用共用控制器，终态立即全关。
  * @param[in] pump 本轮泵状态。
@@ -373,8 +373,8 @@ static void poll_shared_target(const drv_pump_status_t *pump)
   if (s_run.state != next && next == RUN_FILL)
   {
     ESP_LOGI("target", "id=%lu G%u FILL current=%ld target=%ld cutoff=%ld",
-      (unsigned long)s_request.id, s_channel + 1U,
-      (long)s_run.last, (long)target, (long)s_run.cutoff);
+      (unsigned long)s_request.id, s_channel + 1U, (long)s_run.last, (long)target,
+      (long)s_run.cutoff);
   }
   if (s_run.state != next && (next == RUN_VENT_SETTLE || next == RUN_VENT_CHECK))
   {
@@ -431,7 +431,7 @@ bool pressure_target_poll(void)
     }
     s_active = s_taken = true;
     s_channel = 0;
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
     s_run.state = RUN_SELECT;
 #else
     s_phase = TARGET_WAIT_SAMPLE;
@@ -477,7 +477,7 @@ bool pressure_target_poll(void)
     finish("OUTPUT_ERROR", false);
     return true;
   }
-#ifdef BOARD_SHARED_BOOT_TEST
+#ifdef BOARD_PRESSURE_SINGLE_SENSOR
   poll_shared_target(&pump);
   return true;
 #else
@@ -505,14 +505,10 @@ bool pressure_target_poll(void)
   int32_t difference = s_request.target_pa[s_channel] - pressure; /* 静态目标差值。 */
   if (s_phase != TARGET_WAIT_SAMPLE)
   {
-#ifdef BOARD_USE_XS142
-    uint16_t expected = s_inflate ? BOARD_INFLATE_MASK : BOARD_VENT_MASK; /* K2 或 K1 与 K2。 */
-#else
     uint16_t common = s_inflate ?
       DRV_VALVE_GV01_MASK :
       (TARGET_ACTIVE_DEFLATE ? DRV_VALVE_GV02_MASK : DRV_VALVE_VENT_MASK); /* 当前公共路由。 */
     uint16_t expected = (1U << s_channel) | common;                        /* 原八路阀组。 */
-#endif
     if (valve.commanded_mask != expected)
     {
       finish("OUTPUT_ERROR", false);
