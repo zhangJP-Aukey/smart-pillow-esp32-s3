@@ -37,6 +37,12 @@
 #define SUB_OK BIT2
 #define BLE_PRIORITY BIT3
 #define PUB_ACK BIT4
+#define OTA_STOP_REQUEST BIT5
+#define OTA_STOP_DONE BIT6
+#define OTA_PROGRESS_STEP 5
+static bool ota_tracking; /* 仅网络任务维护已受理指令的进度。 */
+static uint8_t ota_seq;   /* 对应原始升级指令序号。 */
+static int ota_last;      /* 上次成功入队的百分比。 */
 #define CONFIG_TIMEOUT_MS 30000
 static const char *TAG = "pillow_mqtt"; /* TAG：日志标签。 */
 typedef __typeof__(((pillow_ble_command_t *)0)->network) network_t;
@@ -863,8 +869,14 @@ static void mqtt_upgrade(uint8_t seq, const uint8_t *data, size_t length)
     return;
   }
   send_frame(seq, PILLOW_WIRE_CMD_ACK, &cmd, PILLOW_WIRE_ACK_BYTES);
-  uint8_t code = pillow_ota_request_cloud(&ota); /* 持久化后才确认受理。 */
+  uint8_t code = pillow_ota_request_cloud(&ota); /* 本地队列接收后确认受理。 */
   xSemaphoreGive(config_slot);
+  if (code == PILLOW_WIRE_RESULT_OK)
+  {
+    ota_seq = seq;
+    ota_tracking = true;
+    ota_last = -1;
+  }
   result(seq, cmd,
     code == PILLOW_WIRE_RESULT_OK ? PILLOW_WIRE_STAGE_ACCEPTED : PILLOW_WIRE_STAGE_FAILED, code,
     NULL, 0);
@@ -903,7 +915,7 @@ static void process_frame(const job_t *job)
   }
   else if (!pillow_protocol_decode(cmd, part.data, part.length, &command))
   {
-    ESP_LOGW(TAG, "RX cmd=%02X parse=unsupported/invalid parameters", cmd);
+    ESP_LOGW(TAG, "RX cmd=0x%02X parse=unsupported/invalid parameters", cmd);
     result(seq, cmd, PILLOW_WIRE_STAGE_FAILED,
       (cmd >= PILLOW_WIRE_CMD_SET_BASIC && cmd <= PILLOW_WIRE_CMD_QUERY_FAULTS &&
         cmd != PILLOW_WIRE_CMD_RESERVED) ?
@@ -912,7 +924,7 @@ static void process_frame(const job_t *job)
       NULL, 0);
     return;
   }
-  ESP_LOGI(TAG, "RX cmd=%02X parse=ok", cmd);
+  ESP_LOGI(TAG, "RX cmd=0x%02X parse=ok", cmd);
 #if !PILLOW_MQTT_PRESSURE_REPORT_ENABLE
   /* 禁止云端读取实时压力或重开周期上报，保留调压、停止及故障事件。 */
   if (cmd == PILLOW_WIRE_CMD_QUERY_PRESSURE || cmd == PILLOW_WIRE_CMD_SET_REPORTING)
@@ -940,6 +952,80 @@ static void process_frame(const job_t *job)
 #endif
     .ota = mqtt_upgrade }; /* MQTT 回包路径。 */
   pillow_command_execute(&link, &command);
+}
+
+void pillow_mqtt_prepare_ota_restart(void)
+{
+  if (!events)
+  {
+    return;
+  }
+  xEventGroupSetBits(events, OTA_STOP_REQUEST);
+  if (!(xEventGroupWaitBits(events, OTA_STOP_DONE, false, true, pdMS_TO_TICKS(3000)) & OTA_STOP_DONE))
+  {
+    ESP_LOGW(TAG, "MQTT stop timed out; proceeding with OTA restart");
+  }
+}
+
+/**
+ * @brief 从本地写入快照发送进度，切换分区后发送 100 并停止 MQTT。
+ * @return 无。仅网络任务操作客户端，掉线不影响 OTA。
+ */
+static void poll_ota_progress(void)
+{
+  bool stop = (xEventGroupGetBits(events) & OTA_STOP_REQUEST) != 0; /* 已提交启动槽。 */
+  if (ota_tracking && client && (xEventGroupGetBits(events) & MQTT_UP))
+  {
+    pillow_ota_status_t status; /* 同步读取写入字节数与总长度。 */
+    pillow_ota_get_status(&status);
+    if (!status.busy && status.error != ESP_OK)
+    {
+      uint8_t code = PILLOW_WIRE_RESULT_STORAGE; /* 通用执行错误。 */
+      if (status.error == ESP_ERR_TIMEOUT)
+      {
+        code = PILLOW_WIRE_RESULT_TIMEOUT;
+      }
+      ota_tracking = result(ota_seq, PILLOW_WIRE_CMD_OTA_START, PILLOW_WIRE_STAGE_FAILED,
+                       code, NULL, 0) < 0;
+    }
+    else if (stop || status.total > 0)
+    {
+      uint8_t percent = 100; /* 只有校验通过且切换启动槽后才能报告 100。 */
+      if (!stop)
+      {
+        int written = (int)((int64_t)status.downloaded * 100 / status.total); /* 已写入比例。 */
+        percent = (uint8_t)(written / OTA_PROGRESS_STEP * OTA_PROGRESS_STEP);
+        if (percent == 100)
+        {
+          percent = 99;
+        }
+      }
+      if (percent > ota_last)
+      {
+        int id = result(ota_seq, PILLOW_WIRE_CMD_OTA_START, PILLOW_WIRE_STAGE_RUNNING,
+          PILLOW_WIRE_RESULT_OK, &percent, 1); /* 进度帧对应的发布编号。 */
+        if (id >= 0)
+        {
+          ota_last = percent;
+          int64_t limit = esp_timer_get_time() + 700000; /* 最后一帧最多等待 700 毫秒。 */
+          while (stop && atomic_load(&published_id) != id && esp_timer_get_time() < limit)
+          {
+            xEventGroupWaitBits(events, PUB_ACK, true, false, pdMS_TO_TICKS(50));
+          }
+        }
+      }
+    }
+  }
+  if (stop)
+  {
+    if (client)
+    {
+      esp_err_t err = esp_mqtt_client_stop(client); /* 已连接时客户端主动发送 DISCONNECT。 */
+      ESP_LOGI(TAG, "OTA MQTT stop: %s", esp_err_to_name(err));
+    }
+    xEventGroupSetBits(events, OTA_STOP_DONE);
+    vTaskSuspend(NULL);
+  }
 }
 
 /**
@@ -983,6 +1069,7 @@ static void worker(void *arg)
         ESP_LOGW(TAG, "Stale/disconnected downlink discarded");
       }
     }
+    poll_ota_progress();
     cmd_link_t route = { .source = TARGET_MQTT,
       .session = atomic_load(&session) }; /* 只向原连接发送终态。 */
     if (client && (xEventGroupGetBits(events) & MQTT_UP))
@@ -1231,5 +1318,9 @@ void pillow_mqtt_get_network_status(uint8_t status[2])
 void pillow_mqtt_set_ble_priority(bool ready)
 {
   (void)ready;
+}
+void pillow_mqtt_prepare_ota_restart(void)
+{
+  /* 未启用 MQTT，无连接需要停止。 */
 }
 #endif

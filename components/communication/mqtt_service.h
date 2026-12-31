@@ -7,6 +7,9 @@
 #pragma once
 #include "esp_err.h"
 #include "sdkconfig.h"
+
+/** @brief 请求网络任务在 OTA 重启前主动断开连接，超时后继续重启。 */
+void pillow_mqtt_prepare_ota_restart(void);
 #include "protocol_parser.h"
 
 /* MQTT transport switch: 1 = enabled, 0 = disabled. */

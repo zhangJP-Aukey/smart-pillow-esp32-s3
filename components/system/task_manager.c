@@ -26,7 +26,6 @@ static const pillow_task_spec_t s_specs[PILLOW_TASK_COUNT] = {
   [PILLOW_TASK_PROTOCOL] = { "protocol_worker", CORE_COMM, 8, 6144, 100 },
   [PILLOW_TASK_NETWORK] = { "pillow_mqtt", CORE_COMM, 5, 8192, 100 },
   [PILLOW_TASK_STORAGE] = { "storage_worker", CORE_COMM, 4, 4096, 1000 },
-  [PILLOW_TASK_OTA_REPORT] = { "ota_report", CORE_COMM, 3, 8192, 500 },
   [PILLOW_TASK_OTA] = { "ota_worker", CORE_COMM, 3, 10240, 1000 },
   [PILLOW_TASK_DIAGNOSTICS] = { "diagnostic", CORE_COMM, 2, 4096, 10000 },
   [PILLOW_TASK_BLE] = { "pillow_ble", CORE_COMM, configMAX_PRIORITIES - 4,

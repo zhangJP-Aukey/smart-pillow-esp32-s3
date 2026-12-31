@@ -215,7 +215,7 @@ esp_err_t pillow_services_start(void)
 #endif
     /* 周期诊断主体已停用，不分配空任务；启动诊断仍由 app_main 执行。 */
     if (i == PILLOW_TASK_NETWORK || i == PILLOW_TASK_BLE || i == PILLOW_TASK_HOST_UART ||
-      i == PILLOW_TASK_DIAGNOSTICS || i == PILLOW_TASK_OTA || i == PILLOW_TASK_OTA_REPORT)
+      i == PILLOW_TASK_DIAGNOSTICS || i == PILLOW_TASK_OTA)
     {
       continue;
     }

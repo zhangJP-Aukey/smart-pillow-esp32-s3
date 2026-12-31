@@ -32,7 +32,6 @@ typedef enum
   PILLOW_TASK_DIAGNOSTICS,
   PILLOW_TASK_BLE,
   PILLOW_TASK_HOST_UART,
-  PILLOW_TASK_OTA_REPORT, /* HTTP 升级结果上报。 */
   PILLOW_TASK_COUNT
 } pillow_task_id_t;
 
